@@ -22,9 +22,10 @@ import {
   type ViewStyle,
 } from "react-native";
 import { useAgentWorkspace } from "./agent-workspace";
+import { useIsChatStreaming } from "./chat-client";
 import { getLocale, t, useLanguage } from "./i18n";
 import { useTheme } from "./theme";
-import { Button, Card, colors, ErrorNotice, Mascot, s } from "./ui";
+import { Button, Card, colors, deriveMascotState, ErrorNotice, Mascot, s } from "./ui";
 import { useWorkspace } from "./workspace";
 
 type InspectorTab = "activity" | "approvals" | "identity" | "mail";
@@ -247,6 +248,23 @@ export function CompanionPanel({
   const agentName = data?.identity.name || "Capyo";
   const pendingActions = workspace.actions.filter((a) => a.status === "awaiting_review");
   const recentActions = workspace.actions.filter((a) => a.status !== "awaiting_review").slice(0, 8);
+  const isChatStreaming = useIsChatStreaming();
+  const mascotState = deriveMascotState({
+    isStreaming: isChatStreaming,
+    tasks: data?.tasks,
+    pendingApprovals: pendingActions.length,
+  });
+  const mascotStatusMeta =
+    mascotState === "creating"
+      ? { dot: "#8B5CF6", label: t("Thinking & creating…") }
+      : mascotState === "working"
+        ? { dot: "#3B82F6", label: t("Working in background…") }
+        : mascotState === "resting"
+          ? { dot: "#10B981", label: t("All caught up · resting") }
+          : {
+              dot: workspace.mode === "live" ? "#22C55E" : "#3B82F6",
+              label: workspace.mode === "live" ? t("Connected") : t("Sample mode"),
+            };
 
   const loadPersona = useCallback(async () => {
     try {
@@ -339,7 +357,7 @@ export function CompanionPanel({
 
       <View style={{ alignItems: "center", gap: 6, marginTop: -8 }}>
         <View style={{ position: "relative" }}>
-          <Mascot size={82} variant={data?.identity.avatar} />
+          <Mascot size={82} variant={data?.identity.avatar} state={mascotState} />
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={t("Edit identity")}
@@ -370,12 +388,10 @@ export function CompanionPanel({
               width: 7,
               height: 7,
               borderRadius: 4,
-              backgroundColor: workspace.mode === "live" ? "#22C55E" : "#3B82F6",
+              backgroundColor: mascotStatusMeta.dot,
             }}
           />
-          <Text style={{ fontSize: 12, color: theme.muted }}>
-            {workspace.mode === "live" ? t("Connected") : t("Sample mode")}
-          </Text>
+          <Text style={{ fontSize: 12, color: theme.muted }}>{mascotStatusMeta.label}</Text>
         </View>
       </View>
 

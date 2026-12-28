@@ -1681,4 +1681,7 @@ export const zhCN: Record<string, string> = {
   "Clear quota": "清零",
   "Free quota": "免费额度",
   "Free trial": "免费体验",
+  "Thinking & creating…": "正在思考与创作…",
+  "Working in background…": "正在后台处理任务…",
+  "All caught up · resting": "处理完成 · 休息中",
 };

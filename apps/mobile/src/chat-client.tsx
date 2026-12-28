@@ -36,6 +36,8 @@ export type ToolRendererFn = (props: ToolRenderProps) => ReactNode;
 interface ChatClientContextValue {
   apiUrl: string;
   token: string;
+  isStreaming: boolean;
+  setRunStreaming: (id: string, active: boolean) => void;
   registerTool: (name: string, render: ToolRendererFn) => () => void;
   getTool: (name: string) => ToolRendererFn | undefined;
   setContextEntry: (id: string, entry: AgentContextEntry | null) => void;
@@ -59,7 +61,15 @@ export function ChatClientProvider({
 }) {
   const toolsRef = useRef(new Map<string, ToolRendererFn>());
   const contextRef = useRef(new Map<string, AgentContextEntry>());
+  const activeRunsRef = useRef(new Set<string>());
+  const [isStreaming, setIsStreaming] = useState(false);
   const [, bumpTools] = useState(0);
+
+  const setRunStreaming = useCallback((id: string, active: boolean) => {
+    if (active) activeRunsRef.current.add(id);
+    else activeRunsRef.current.delete(id);
+    setIsStreaming(activeRunsRef.current.size > 0);
+  }, []);
 
   const registerTool = useCallback((name: string, render: ToolRendererFn) => {
     toolsRef.current.set(name, render);
@@ -81,8 +91,26 @@ export function ChatClientProvider({
   const getContextEntries = useCallback(() => Array.from(contextRef.current.values()), []);
 
   const value = useMemo<ChatClientContextValue>(
-    () => ({ apiUrl, token, registerTool, getTool, setContextEntry, getContextEntries }),
-    [apiUrl, token, registerTool, getTool, setContextEntry, getContextEntries],
+    () => ({
+      apiUrl,
+      token,
+      isStreaming,
+      setRunStreaming,
+      registerTool,
+      getTool,
+      setContextEntry,
+      getContextEntries,
+    }),
+    [
+      apiUrl,
+      token,
+      isStreaming,
+      setRunStreaming,
+      registerTool,
+      getTool,
+      setContextEntry,
+      getContextEntries,
+    ],
   );
 
   return <ChatClientContext.Provider value={value}>{children}</ChatClientContext.Provider>;
@@ -92,6 +120,12 @@ function useChatClient(): ChatClientContextValue {
   const ctx = useContext(ChatClientContext);
   if (!ctx) throw new Error("ChatClientProvider is missing");
   return ctx;
+}
+
+/** True while any chat SSE stream is actively generating a reply. */
+export function useIsChatStreaming(): boolean {
+  const ctx = useContext(ChatClientContext);
+  return ctx?.isStreaming ?? false;
 }
 
 /** Register an application context entry forwarded to the server on each turn. */
@@ -266,12 +300,22 @@ function applyStreamEvent(prev: Message[], ev: BaseEvent): Message[] {
  * Streams token-by-token straight from `/api/chat/stream` with abort & 409 thread-lock handling.
  */
 export function useLocalChatStream(threadId: string) {
-  const { apiUrl, token, getContextEntries } = useChatClient();
+  const { apiUrl, token, getContextEntries, setRunStreaming } = useChatClient();
   const [messages, setMessagesState] = useState<Message[]>([]);
   const [isRunning, setIsRunning] = useState(false);
   const messagesRef = useRef<Message[]>([]);
   const runningRef = useRef(false);
+  const activeRunIdRef = useRef<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (activeRunIdRef.current) {
+        setRunStreaming(activeRunIdRef.current, false);
+        activeRunIdRef.current = null;
+      }
+    };
+  }, [setRunStreaming]);
 
   const setMessages = useCallback((next: Message[] | ((prev: Message[]) => Message[])) => {
     const updated = typeof next === "function" ? next(messagesRef.current) : next;
@@ -301,8 +345,11 @@ export function useLocalChatStream(threadId: string) {
 
   const runTurn = useCallback(async (): Promise<Message[]> => {
     if (runningRef.current) throw new Error("The conversation is already running.");
+    const runId = makeId("run");
     runningRef.current = true;
+    activeRunIdRef.current = runId;
     setIsRunning(true);
+    setRunStreaming(runId, true);
     const controller = new AbortController();
     abortRef.current = controller;
     let streamError: Error | null = null;
@@ -317,7 +364,7 @@ export function useLocalChatStream(threadId: string) {
         },
         body: JSON.stringify({
           threadId,
-          runId: makeId("run"),
+          runId,
           messages: messagesRef.current,
           state: {},
           tools: [],
@@ -398,9 +445,11 @@ export function useLocalChatStream(threadId: string) {
     } finally {
       abortRef.current = null;
       runningRef.current = false;
+      activeRunIdRef.current = null;
       setIsRunning(false);
+      setRunStreaming(runId, false);
     }
-  }, [apiUrl, token, threadId, getContextEntries, setMessages]);
+  }, [apiUrl, token, threadId, getContextEntries, setMessages, setRunStreaming]);
 
   return {
     messages,

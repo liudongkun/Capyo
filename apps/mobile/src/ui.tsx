@@ -411,13 +411,62 @@ export function LinkRow({
     </Pressable>
   );
 }
-/** OpenFuse's original capybara, shared by every assistant surface. */
+export type MascotState = "idle" | "working" | "creating" | "resting";
+
+const MASCOT_SOURCES: Record<MascotState, ReturnType<typeof require>> = {
+  idle: require("../assets/capybara.png"),
+  working: require("../assets/capybara-working.png"),
+  creating: require("../assets/capybara-creating.png"),
+  resting: require("../assets/capybara-resting.png"),
+};
+
+/** Derive live mascot pose from chat streaming + server task status. */
+export function deriveMascotState(input: {
+  isStreaming?: boolean;
+  tasks?: ReadonlyArray<{
+    status: string;
+    kind?: string;
+    input?: Record<string, unknown>;
+    updatedAt?: string;
+  }>;
+  pendingApprovals?: number;
+  now?: number;
+}): MascotState {
+  if (input.isStreaming) return "creating";
+  const tasks = input.tasks ?? [];
+  const active = tasks.find((t) => t.status === "running" || t.status === "queued");
+  if (active) {
+    const profile = typeof active.input?.profile === "string" ? active.input.profile : "";
+    if (active.kind === "plan" || profile === "space_builder") return "creating";
+    return "working";
+  }
+  if (
+    (input.pendingApprovals ?? 0) > 0 ||
+    tasks.some((t) => t.status === "waiting_approval" || t.status === "waiting_input")
+  ) {
+    return "resting";
+  }
+  const now = input.now ?? Date.now();
+  const recentlyDone = tasks.some(
+    (t) =>
+      t.status === "succeeded" &&
+      t.updatedAt &&
+      now - Date.parse(t.updatedAt) >= 0 &&
+      now - Date.parse(t.updatedAt) <= 10 * 60_000,
+  );
+  if (recentlyDone) return "resting";
+  return "idle";
+}
+
+/** Original plush Capyo mascot shared across surfaces, reacting to live assistant state. */
 export function Mascot({
   size = 42,
   variant = "sky",
+  state = "idle",
 }: {
   size?: number;
   variant?: "sky" | "sand" | "lilac";
+  state?: MascotState;
 }) {
   useLanguage();
   const palette = {
@@ -439,7 +488,7 @@ export function Mascot({
         }}
       />
       <Image
-        source={require("../assets/capybara.png")}
+        source={MASCOT_SOURCES[state]}
         resizeMode="contain"
         style={{ width: size, height: size }}
         accessible={false}

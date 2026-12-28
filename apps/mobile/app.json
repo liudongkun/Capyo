@@ -3,6 +3,7 @@
     "name": "Capyo",
     "slug": "openfuse",
     "scheme": "openfuse",
+    "icon": "./assets/icon.png",
     "version": "0.1.0",
     "orientation": "default",
     "userInterfaceStyle": "light",
@@ -18,7 +19,11 @@
       }
     },
     "android": { "package": "app.openfuse.mobile" },
-    "web": { "bundler": "metro", "name": "Capyo — your calm AI buddy & butler" },
+    "web": {
+      "bundler": "metro",
+      "name": "Capyo — your calm AI buddy & butler",
+      "favicon": "./assets/favicon.png"
+    },
     "plugins": [
       "expo-document-picker",
       "@config-plugins/react-native-blob-util",

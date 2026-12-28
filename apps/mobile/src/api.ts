@@ -2,10 +2,21 @@ import { Platform } from "react-native";
 import { readApiPayload } from "./api-response";
 
 const rawApiUrl = process.env.EXPO_PUBLIC_API_URL?.trim();
+function defaultWebApiUrl(): string {
+  if (typeof window === "undefined") return "http://localhost:8787";
+  const host = window.location.hostname;
+  const isLocalDev = host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+  return isLocalDev ? "http://localhost:8787" : window.location.origin;
+}
 export const API_URL = (
   rawApiUrl === "same-origin" && Platform.OS === "web" && typeof window !== "undefined"
     ? window.location.origin
-    : rawApiUrl || (Platform.OS === "android" ? "http://10.0.2.2:8787" : "http://localhost:8787")
+    : rawApiUrl ||
+      (Platform.OS === "web"
+        ? defaultWebApiUrl()
+        : Platform.OS === "android"
+          ? "http://10.0.2.2:8787"
+          : "http://localhost:8787")
 ).replace(/\/$/, "");
 
 let activeApiUrl = API_URL;

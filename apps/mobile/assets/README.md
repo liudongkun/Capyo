@@ -1,5 +1,10 @@
-# OpenFuse capybara
+# Capyo Mascot Assets
 
-`capybara.png` is original artwork generated for OpenFuse with the built-in image-generation tool on September 16, 2026. The transparent PNG is bundled locally and used by the shared `Mascot` component. Sky, sand and lilac backgrounds preserve the avatar color preference. The asset is included under this repository's MIT license.
+Original plush Capybara IP pack (CC BY 4.0) created for **Capyo** (`https://github.com/liudongkun/Capyo` · `https://capyo.dev`):
 
-Generation prompt: “An original friendly capybara assistant mascot, with a broad boxy rounded snout, small round ears, tiny relaxed eyes, a squat body and short legs. Sitting in a gentle three-quarter view, with warm caramel and oat tan coloring, a calm expression, a soft clay/plush finish and restrained detail readable at 48–96 pixels. Entire character centered on a transparent background. One character, no clothing, props, text, logos or watermark.”
+- `capybara.png` — `idle` (waving default / welcome)
+- `capybara-working.png` — `working` (glasses + laptop, background tasks running)
+- `capybara-creating.png` — `creating` (glowing orb, streaming / generating)
+- `capybara-resting.png` — `resting` (scarf + warm mug, resting / waiting for review)
+- `icon.png` — 512×512 rounded app icon
+- `favicon.png` — 512×512 flat transparent favicon

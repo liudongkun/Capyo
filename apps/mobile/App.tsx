@@ -42,7 +42,7 @@ import { API_URL, FuseApi, fetchMe, getApiUrl, setApiUrl } from "./src/api";
 import { AuthScreen } from "./src/auth-screen";
 import { readAuthPrefs, writeAuthPrefs } from "./src/auth-storage";
 import { ChatScreen, WorkspaceTools } from "./src/chat";
-import { ChatClientProvider } from "./src/chat-client";
+import { ChatClientProvider, useIsChatStreaming } from "./src/chat-client";
 import { CompanionPanel, type PersonaEditKind, PersonaEditorModal } from "./src/companion-panel";
 import { ComputerEntry } from "./src/computer";
 import { ComputerDraftProvider } from "./src/computer-drafts";
@@ -58,7 +58,7 @@ import { SettingsModal, type SettingsTab } from "./src/settings-modal";
 import { SpacesScreen } from "./src/spaces";
 import { useTheme } from "./src/theme";
 import { ThreadsProvider, ThreadsSheet, useFuseThread } from "./src/threads";
-import { Button, colors, ErrorNotice, IconButton, Mascot, s } from "./src/ui";
+import { Button, colors, deriveMascotState, ErrorNotice, IconButton, Mascot, s } from "./src/ui";
 import { type Detail, useWorkspace, WorkspaceContext } from "./src/workspace";
 
 function RailIconButton({
@@ -200,14 +200,26 @@ export default function App() {
     void (async () => {
       try {
         const prefs = await readAuthPrefs();
-        const url = prefs.apiUrl ? setApiUrl(prefs.apiUrl) : getApiUrl();
+        let savedApiUrl = prefs.apiUrl;
+        if (Platform.OS === "web" && typeof window !== "undefined" && savedApiUrl) {
+          const host = window.location.hostname;
+          const isLocalPage = host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+          const isLocalTarget = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(
+            savedApiUrl.trim(),
+          );
+          if (!isLocalPage && isLocalTarget) {
+            savedApiUrl = undefined;
+            await writeAuthPrefs({ token: prefs.token });
+          }
+        }
+        const url = savedApiUrl ? setApiUrl(savedApiUrl) : getApiUrl();
         if (alive) setActiveApiUrl(url);
         if (prefs.token) {
           try {
             await fetchMe(prefs.token);
             if (alive) setToken(prefs.token);
           } catch {
-            await writeAuthPrefs({ apiUrl: prefs.apiUrl });
+            await writeAuthPrefs({ apiUrl: savedApiUrl });
             if (alive) setError("Session expired. Sign in again.");
           }
         }
@@ -500,23 +512,32 @@ function WorkspaceShell({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [desktop, goDesktop, navigate]);
-  const pending =
-    (data?.notifications.filter((n) => !n.read).length || 0) +
-    workspace.actions.filter((a) => a.status === "awaiting_review").length;
+  const isChatStreaming = useIsChatStreaming();
+  const pendingApprovals = workspace.actions.filter((a) => a.status === "awaiting_review").length;
+  const mascotState = deriveMascotState({
+    isStreaming: isChatStreaming,
+    tasks: data?.tasks,
+    pendingApprovals,
+  });
+  const pending = (data?.notifications.filter((n) => !n.read).length || 0) + pendingApprovals;
   const activeTask =
     data?.tasks.find(
       (task) => task.status === "waiting_approval" || task.status === "waiting_input",
     ) || data?.tasks.find((task) => task.status === "running");
   const agentName = data?.identity.name || "Capyo";
-  const status = activeTask
-    ? activeTask.status === "waiting_approval"
-      ? `Ready to review · ${activeTask.title}`
-      : activeTask.status === "waiting_input"
-        ? `Needs your input · ${activeTask.title}`
-        : activeTask.plan.find((step) => step.status === "running")?.title || activeTask.title
-    : data?.tasks.some((task) => task.status === "queued")
-      ? "Picking up your next task…"
-      : "Here when you need me";
+  const status = isChatStreaming
+    ? "Thinking & creating…"
+    : activeTask
+      ? activeTask.status === "waiting_approval"
+        ? `Ready to review · ${activeTask.title}`
+        : activeTask.status === "waiting_input"
+          ? `Needs your input · ${activeTask.title}`
+          : activeTask.plan.find((step) => step.status === "running")?.title || activeTask.title
+      : data?.tasks.some((task) => task.status === "queued")
+        ? "Picking up your next task…"
+        : mascotState === "resting"
+          ? "All caught up · resting"
+          : "Here when you need me";
   const title = titles[section] || titles.apps;
   const Screen =
     section === "spaces"
@@ -606,7 +627,7 @@ function WorkspaceShell({
                           justifyContent: "center",
                         }}
                       >
-                        <Mascot size={34} variant={data?.identity.avatar} />
+                        <Mascot size={34} variant={data?.identity.avatar} state={mascotState} />
                       </Pressable>
                       {avatarHovered && Platform.OS === "web" && (
                         <View
@@ -807,7 +828,7 @@ function WorkspaceShell({
                           opacity: pressed ? 0.8 : 1,
                         })}
                       >
-                        <Mascot size={38} variant={data?.identity.avatar} />
+                        <Mascot size={38} variant={data?.identity.avatar} state={mascotState} />
                       </Pressable>
                       {centerAvatarHovered && Platform.OS === "web" && (
                         <View
@@ -830,12 +851,12 @@ function WorkspaceShell({
                           <Text style={{ fontSize: 12, fontWeight: "600", color: theme.text }}>
                             {t(agentName)}
                           </Text>
-                          {activeTask && (
+                          {(activeTask || isChatStreaming || mascotState === "resting") && (
                             <Text
                               numberOfLines={1}
                               style={{ fontSize: 11, color: theme.muted, maxWidth: 190 }}
                             >
-                              {status}
+                              {t(status)}
                             </Text>
                           )}
                         </View>
@@ -933,7 +954,7 @@ function WorkspaceShell({
                       opacity: pressed ? 0.65 : 1,
                     })}
                   >
-                    <Mascot size={49} variant={data?.identity.avatar} />
+                    <Mascot size={49} variant={data?.identity.avatar} state={mascotState} />
                     <Text
                       style={{
                         fontSize: 16,
