@@ -206,7 +206,7 @@ export class AgentService {
   async ensure(owner: string) {
     await this.db.insertIfAbsent(owner, "agent-settings", {
       id: "identity",
-      name: "CapyMate",
+      name: "Capyo",
       tone: "warm",
     });
   }
@@ -232,7 +232,7 @@ export class AgentService {
       memories,
       artifacts,
       notifications,
-      identity: identity ?? { name: "CapyMate", tone: "warm" },
+      identity: identity ?? { name: "Capyo", tone: "warm" },
       worker: {
         running:
           this.worker.running ||
@@ -1279,7 +1279,7 @@ export class AgentService {
       allowedTools: new Set(readOnlyTools.map((t) => t.name)),
       roleLabel: "handoff_reviewer",
       prompt:
-        "You are CapyMate's main-brain handoff reviewer. Verify background task reports against current conversation and state before informing the user. Read-only: never claim you executed external writes or spawned tasks.",
+        "You are Capyo's main-brain handoff reviewer. Verify background task reports against current conversation and state before informing the user. Read-only: never claim you executed external writes or spawned tasks.",
     });
     let text = "";
     let runError: string | undefined;

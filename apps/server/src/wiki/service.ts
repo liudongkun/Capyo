@@ -26,7 +26,7 @@ const configCollection = "wiki-config";
 const sourcesCollection = "wiki-sources";
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 
-const DEFAULT_SCHEMA_MD = `# CapyMate LLM Wiki Schema
+const DEFAULT_SCHEMA_MD = `# Capyo LLM Wiki Schema
 
 本目录遵循 Andrej Karpathy 提出的 **LLM Wiki（编译型知识库）** 规范，完全兼容 **Obsidian** 直接打开与人工审计。
 

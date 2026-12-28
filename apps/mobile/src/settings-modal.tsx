@@ -75,7 +75,7 @@ export function SettingsModal({
   const { workspace, api, navigate, open, notify } = useWorkspace();
   const { data, mutate } = useAgentWorkspace();
   const [tab, setTab] = useState<SettingsTab>(initialTab);
-  const [name, setName] = useState(data?.identity.name || "CapyMate");
+  const [name, setName] = useState(data?.identity.name || "Capyo");
   const [tone, setTone] = useState(data?.identity.tone || "warm");
   const [avatar, setAvatar] = useState(data?.identity.avatar || "sky");
   const [showChatUpdates, setShowChatUpdates] = useState(data?.identity.showChatUpdates !== false);
@@ -585,7 +585,7 @@ export function SettingsModal({
                     <Mascot size={46} variant={avatar} />
                     <View style={{ flex: 1, gap: 2 }}>
                       <Text style={{ fontSize: 14.5, fontWeight: "600", color: theme.text }}>
-                        {t(data?.identity.name || "CapyMate")}
+                        {t(data?.identity.name || "Capyo")}
                       </Text>
                       <Text style={[s.small, { color: theme.muted }]}>
                         {workspace.mode === "live"
@@ -1522,7 +1522,7 @@ export function SettingsModal({
                   style={{ backgroundColor: "#F6F6F7", borderRadius: 16, padding: 18, gap: 12 }}
                 >
                   <Text style={{ fontSize: 14, fontWeight: "600", color: colors.text }}>
-                    {t("CapyMate Eval Dashboard")}
+                    {t("Capyo Eval Dashboard")}
                   </Text>
                   <Text style={s.muted}>
                     {t("Inspect real TTFT, TPOT, KV-Cache hit curves, traces, and suite scores.")}

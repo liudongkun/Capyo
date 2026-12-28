@@ -456,7 +456,7 @@ export function buildHandoffReviewPrompt(input: {
 
   return [
     "Review this settled background task handoff against the user's current conversation and state BEFORE relaying it.",
-    "Write ONE concise Chinese reply (or brief bullet list) to the user as CapyMate.",
+    "Write ONE concise Chinese reply (or brief bullet list) to the user as Capyo.",
     "Rules:",
     "1. Check whether the result matches the done criteria and evidence; cite concrete URLs/facts when present.",
     "2. Check for staleness or contradictions with recent user messages or newer tasks. If stale/superseded/contradicted, clearly mark it as outdated and do NOT present it as current truth.",

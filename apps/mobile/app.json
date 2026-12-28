@@ -1,6 +1,6 @@
 {
   "expo": {
-    "name": "CapyMate",
+    "name": "Capyo",
     "slug": "openfuse",
     "scheme": "openfuse",
     "version": "0.1.0",
@@ -18,7 +18,7 @@
       }
     },
     "android": { "package": "app.openfuse.mobile" },
-    "web": { "bundler": "metro", "name": "CapyMate — your calm AI buddy & butler" },
+    "web": { "bundler": "metro", "name": "Capyo — your calm AI buddy & butler" },
     "plugins": [
       "expo-document-picker",
       "@config-plugins/react-native-blob-util",

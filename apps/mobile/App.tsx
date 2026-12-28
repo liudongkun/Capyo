@@ -187,8 +187,8 @@ export default function App() {
       document.documentElement.lang = language;
       document.title =
         language === "zh-CN"
-          ? "CapyMate — 你的卡皮巴拉 AI 管家"
-          : "CapyMate — your calm AI buddy & butler";
+          ? "Capyo — 你的卡皮巴拉 AI 管家"
+          : "Capyo — your calm AI buddy & butler";
     }
   }, [language]);
   const [token, setToken] = useState("");
@@ -507,7 +507,7 @@ function WorkspaceShell({
     data?.tasks.find(
       (task) => task.status === "waiting_approval" || task.status === "waiting_input",
     ) || data?.tasks.find((task) => task.status === "running");
-  const agentName = data?.identity.name || "CapyMate";
+  const agentName = data?.identity.name || "Capyo";
   const status = activeTask
     ? activeTask.status === "waiting_approval"
       ? `Ready to review · ${activeTask.title}`

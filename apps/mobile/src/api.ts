@@ -76,7 +76,7 @@ export class FuseApi {
 
 export async function fetchAuthConfig(baseUrl = activeApiUrl): Promise<AuthConfig> {
   const response = await fetch(`${baseUrl}/api/auth/config`);
-  return readApiPayload<AuthConfig>(response, "Could not reach the CapyMate server.");
+  return readApiPayload<AuthConfig>(response, "Could not reach the Capyo server.");
 }
 
 export async function loginAccount(input: {

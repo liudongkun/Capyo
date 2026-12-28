@@ -1,0 +1,162 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 620" width="1200" height="620" fill="none">
+  <defs>
+    <linearGradient id="bgDark" x1="0" y1="0" x2="1200" y2="620" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0D1016"/>
+      <stop offset="55%" stop-color="#111621"/>
+      <stop offset="100%" stop-color="#141B28"/>
+    </linearGradient>
+    <radialGradient id="glowSkyDark" cx="0.22" cy="0.18" r="0.55">
+      <stop offset="0%" stop-color="#3B82F6" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#3B82F6" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowWarmDark" cx="0.82" cy="0.82" r="0.5">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#F59E0B" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="soulCardD" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#E11D48"/>
+      <stop offset="100%" stop-color="#881337"/>
+    </linearGradient>
+    <linearGradient id="memCardD" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#1E3A8A"/>
+    </linearGradient>
+    <filter id="windowShadowD" x="-8%" y="-8%" width="116%" height="122%">
+      <feDropShadow dx="0" dy="24" stdDeviation="28" flood-color="#000000" flood-opacity="0.55"/>
+    </filter>
+    <filter id="phoneShadowD" x="-16%" y="-12%" width="132%" height="132%">
+      <feDropShadow dx="0" dy="20" stdDeviation="22" flood-color="#000000" flood-opacity="0.65"/>
+    </filter>
+  </defs>
+
+  <!-- Calm dark studio canvas -->
+  <rect width="1200" height="620" rx="28" fill="url(#bgDark)"/>
+  <rect width="1200" height="620" rx="28" fill="url(#glowSkyDark)"/>
+  <rect width="1200" height="620" rx="28" fill="url(#glowWarmDark)"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="618.5" rx="27.25" stroke="#222938" stroke-width="1.5"/>
+
+  <!-- Desktop App Window -->
+  <g filter="url(#windowShadowD)">
+    <rect x="56" y="44" width="972" height="532" rx="22" fill="#161A22" stroke="#262D3B" stroke-width="1.2"/>
+
+    <!-- Top Chrome -->
+    <rect x="56" y="44" width="972" height="46" rx="22" fill="#1B202B"/>
+    <rect x="56" y="68" width="972" height="22" fill="#1B202B"/>
+    <line x1="56" y1="90" x2="1028" y2="90" stroke="#262D3B" stroke-width="1"/>
+    <circle cx="84" cy="67" r="5.5" fill="#F87171"/>
+    <circle cx="102" cy="67" r="5.5" fill="#FBBF24"/>
+    <circle cx="120" cy="67" r="5.5" fill="#34D399"/>
+
+    <!-- Address pill -->
+    <rect x="436" y="55" width="212" height="24" rx="12" fill="#12161E" stroke="#2A3242" stroke-width="1"/>
+    <circle cx="456" cy="67" r="3.5" fill="#34D399"/>
+    <text x="546" y="71" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="600" fill="#CBD5E1">https://capyo.dev</text>
+
+    <!-- Left Slim Rail -->
+    <rect x="56" y="90" width="54" height="486" fill="#13171F"/>
+    <path d="M56 554 C56 566.15 65.85 576 78 576 L110 576 L110 554 Z" fill="#13171F"/>
+    <line x1="110" y1="90" x2="110" y2="576" stroke="#262D3B" stroke-width="1"/>
+
+    <!-- Rail icons -->
+    <rect x="68" y="108" width="30" height="30" rx="10" fill="#1E3A5F"/>
+    <circle cx="83" cy="123" r="6" stroke="#60A5FA" stroke-width="1.8"/>
+    <rect x="73" y="156" width="20" height="20" rx="6" stroke="#64748B" stroke-width="1.6"/>
+    <rect x="73" y="196" width="20" height="20" rx="6" stroke="#64748B" stroke-width="1.6"/>
+    <rect x="73" y="236" width="20" height="20" rx="6" stroke="#64748B" stroke-width="1.6"/>
+    <circle cx="83" cy="544" r="9" stroke="#64748B" stroke-width="1.6"/>
+
+    <!-- Free Trial Quota Pill -->
+    <rect x="148" y="108" width="544" height="32" rx="12" fill="#1B202C" stroke="#2A3242" stroke-width="1"/>
+    <circle cx="166" cy="124" r="4" fill="#60A5FA"/>
+    <text x="178" y="128" font-family="Inter, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="500" fill="#CBD5E1">免费体验额度：剩余 986K / 1M tokens · 不限次数</text>
+    <text x="676" y="128" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600" fill="#60A5FA">切换自有 API Key</text>
+
+    <!-- Timestamp -->
+    <text x="420" y="164" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11" fill="#64748B">今天 08:30</text>
+
+    <!-- User Message Bubble -->
+    <rect x="292" y="180" width="400" height="58" rx="18" fill="#1D3A5F"/>
+    <text x="312" y="204" font-family="Inter, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="500" fill="#F1F5F9">帮我调研三家轻量 TypeScript Agent 框架对比，</text>
+    <text x="312" y="224" font-family="Inter, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="500" fill="#F1F5F9">顺便今晚 8 点提醒我复盘一下选型。</text>
+
+    <!-- Assistant Reply Bubble -->
+    <rect x="148" y="252" width="468" height="72" rx="18" fill="#1F2533"/>
+    <text x="168" y="278" font-family="Inter, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="13" fill="#E2E8F0">好的，已派后台调研员并行检索官方资料，并设好今晚 20:00 的</text>
+    <text x="168" y="299" font-family="Inter, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="13" fill="#E2E8F0">定时提醒（0 Token 纯提醒）。关掉网页也会继续跑，齐了我核对完告诉你。</text>
+
+    <!-- Streaming Fan-In Verified Handoff Bubble -->
+    <rect x="148" y="340" width="528" height="128" rx="18" fill="#19202D" stroke="#2C3E5A" stroke-width="1.5"/>
+    <rect x="166" y="356" width="136" height="22" rx="11" fill="#064E3B"/>
+    <text x="234" y="371" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="600" fill="#6EE7B7">已完成 · 主脑复核通过</text>
+    <text x="314" y="371" font-family="Inter, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11" fill="#94A3B8">流式 fan-in 3/3 已汇齐 · 附 6 条官方来源</text>
+    <text x="168" y="400" font-family="Inter, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="600" fill="#F8FAFC">三家轻量 TS Agent 框架调研结论</text>
+    <text x="168" y="422" font-family="Inter, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" fill="#CBD5E1">• @tanstack/ai：薄适配层，易掌控 KV-Cache 与自研 Harness 护栏</text>
+    <text x="168" y="443" font-family="Inter, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" fill="#CBD5E1">• Vercel AI SDK：生态最全 · LangGraph.js：强固定状态图审批流</text>
+
+    <!-- Composer Bar -->
+    <rect x="148" y="504" width="544" height="48" rx="24" fill="#12161E" stroke="#2A3242" stroke-width="1.4"/>
+    <text x="174" y="534" font-family="Inter, -apple-system, sans-serif" font-size="21" font-weight="300" fill="#94A3B8">+</text>
+    <text x="206" y="533" font-family="Inter, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="13" fill="#64748B">和 Capyo 说点什么…</text>
+    <circle cx="668" cy="528" r="15" fill="#F8FAFC"/>
+    <path d="M668 534 L668 522 M663 526 L668 521 L673 526" stroke="#0F172A" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <!-- Right Companion Inspector Panel -->
+    <line x1="728" y1="90" x2="728" y2="576" stroke="#262D3B" stroke-width="1"/>
+    <!-- Capyo Emblem -->
+    <circle cx="878" cy="148" r="32" fill="#2A2319" stroke="#574226" stroke-width="1.5"/>
+    <ellipse cx="878" cy="153" rx="18" ry="13" fill="#B47846"/>
+    <circle cx="865" cy="141" r="4.2" fill="#9A6235"/>
+    <circle cx="891" cy="141" r="4.2" fill="#9A6235"/>
+    <ellipse cx="878" cy="157" rx="9" ry="6" fill="#C98E5B"/>
+    <circle cx="871" cy="149" r="1.8" fill="#111827"/>
+    <circle cx="885" cy="149" r="1.8" fill="#111827"/>
+    <ellipse cx="878" cy="134" rx="5.5" ry="4" fill="#FB923C"/>
+    <path d="M878 130 L880 127" stroke="#22C55E" stroke-width="1.5" stroke-linecap="round"/>
+
+    <text x="878" y="204" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="18" font-weight="700" fill="#F8FAFC">Capyo</text>
+    <circle cx="841" cy="221" r="3.8" fill="#34D399"/>
+    <text x="886" y="225" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5" fill="#94A3B8">在线 · 云端常驻</text>
+
+    <!-- Persona & Memory Gradient Cards -->
+    <rect x="752" y="248" width="118" height="122" rx="18" fill="url(#soulCardD)"/>
+    <text x="768" y="276" font-family="Inter, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="15" font-weight="700" fill="#FFFFFF">人设</text>
+    <text x="768" y="295" font-family="Inter, -apple-system, sans-serif" font-size="11" fill="#FFE4E6">SOUL.md</text>
+    <text x="768" y="352" font-family="Inter, -apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="10.5" fill="#FECDD3">温和克制 · 少打扰</text>
+
+    <rect x="886" y="248" width="118" height="122" rx="18" fill="url(#memCardD)"/>
+    <text x="902" y="276" font-family="Inter, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="15" font-weight="700" fill="#FFFFFF">记忆</text>
+    <text x="902" y="295" font-family="Inter, -apple-system, sans-serif" font-size="11" fill="#DBEAFE">MEMORY.md</text>
+    <text x="902" y="352" font-family="Inter, -apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="10.5" fill="#BFDBFE">分层记忆 · 个人 Wiki</text>
+
+    <!-- Supported Models Compact Section -->
+    <text x="754" y="404" font-family="Inter, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600" fill="#94A3B8">兼容全球模型 · BYOK 加密隔离</text>
+    <rect x="752" y="418" width="66" height="24" rx="12" fill="#1F2533" stroke="#2D3648"/>
+    <text x="785" y="434" text-anchor="middle" font-family="Inter, -apple-system, sans-serif" font-size="11" font-weight="600" fill="#E2E8F0">OpenAI</text>
+    <rect x="826" y="418" width="66" height="24" rx="12" fill="#1F2533" stroke="#2D3648"/>
+    <text x="859" y="434" text-anchor="middle" font-family="Inter, -apple-system, sans-serif" font-size="11" font-weight="600" fill="#E2E8F0">Claude</text>
+    <rect x="900" y="418" width="66" height="24" rx="12" fill="#1F2533" stroke="#2D3648"/>
+    <text x="933" y="434" text-anchor="middle" font-family="Inter, -apple-system, sans-serif" font-size="11" font-weight="600" fill="#E2E8F0">Gemini</text>
+
+    <rect x="752" y="450" width="76" height="24" rx="12" fill="#1F2533" stroke="#2D3648"/>
+    <text x="790" y="466" text-anchor="middle" font-family="Inter, -apple-system, sans-serif" font-size="11" font-weight="600" fill="#E2E8F0">DeepSeek</text>
+    <rect x="836" y="450" width="84" height="24" rx="12" fill="#1F2533" stroke="#2D3648"/>
+    <text x="878" y="466" text-anchor="middle" font-family="Inter, -apple-system, sans-serif" font-size="11" font-weight="600" fill="#E2E8F0">OpenRouter</text>
+    <rect x="928" y="450" width="74" height="24" rx="12" fill="#1E3A5F" stroke="#2B5282"/>
+    <text x="965" y="466" text-anchor="middle" font-family="Inter, -apple-system, sans-serif" font-size="11" font-weight="600" fill="#93C5FD">+7 More</text>
+  </g>
+
+  <!-- Floating Mobile Reminder Card -->
+  <g filter="url(#phoneShadowD)">
+    <rect x="942" y="394" width="212" height="196" rx="28" fill="#0B0D12" stroke="#2D3648" stroke-width="1.2"/>
+    <rect x="950" y="402" width="196" height="180" rx="22" fill="#181D27"/>
+    <rect x="1022" y="410" width="52" height="5" rx="2.5" fill="#2D3648"/>
+    <text x="966" y="438" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="700" fill="#F8FAFC">Capyo Mobile</text>
+    <text x="1130" y="438" text-anchor="end" font-family="Inter, -apple-system, sans-serif" font-size="10.5" fill="#64748B">20:00</text>
+    <rect x="964" y="452" width="168" height="62" rx="14" fill="#1F2533" stroke="#2D3648"/>
+    <text x="976" y="472" font-family="Inter, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600" fill="#F8FAFC">⏰ 定时提醒 · 复盘选型</text>
+    <text x="976" y="491" font-family="Inter, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="10.5" fill="#94A3B8">三家框架报告已同步主对话</text>
+    <text x="976" y="505" font-family="Inter, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="10.5" fill="#60A5FA">0 Token 纯提醒 · 自动收尾</text>
+    <rect x="964" y="524" width="168" height="42" rx="14" fill="#1E3A5F"/>
+    <text x="1048" y="549" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600" fill="#93C5FD">Web · iOS 多端随时访问</text>
+  </g>
+</svg>

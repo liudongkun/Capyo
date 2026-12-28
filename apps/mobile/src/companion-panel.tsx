@@ -244,7 +244,7 @@ export function CompanionPanel({
     }
   }
 
-  const agentName = data?.identity.name || "CapyMate";
+  const agentName = data?.identity.name || "Capyo";
   const pendingActions = workspace.actions.filter((a) => a.status === "awaiting_review");
   const recentActions = workspace.actions.filter((a) => a.status !== "awaiting_review").slice(0, 8);
 

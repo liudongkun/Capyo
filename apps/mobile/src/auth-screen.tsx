@@ -150,7 +150,7 @@ export function AuthScreen({
                 textAlign: "center",
               }}
             >
-              {t("Welcome to CapyMate.")}
+              {t("Welcome to Capyo.")}
             </Text>
             <Text style={[s.muted, { textAlign: "center" }]}>
               {t("A little room for your day.")}

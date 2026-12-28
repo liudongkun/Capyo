@@ -993,7 +993,7 @@ export function DelegateSheet({ goalId, milestoneId }: { goalId?: string; milest
   return (
     <Sheet
       title={t("Hand over an outcome")}
-      subtitle={t("CapyMate saves a plan and keeps working on the server.")}
+      subtitle={t("Capyo saves a plan and keeps working on the server.")}
       onClose={close}
     >
       {milestoneId && (
@@ -1216,7 +1216,7 @@ function IdeaCard({ idea }: { idea: Idea }) {
           <EvidenceList items={idea.evidence} />
           {editing && (
             <Field
-              label={t("What should CapyMate do?")}
+              label={t("What should Capyo do?")}
               value={prompt}
               onChangeText={setPrompt}
               multiline
@@ -1645,7 +1645,7 @@ function MonitorForm({ onDone }: { onDone: () => void }) {
         {sample
           ? t("Changes to this built-in page stay in your workspace.")
           : t(
-              "CapyMate checks this public page on the server and saves meaningful changes in Notifications.",
+              "Capyo checks this public page on the server and saves meaningful changes in Notifications.",
             )}
       </Text>
       <ErrorNotice error={error} />
@@ -1806,7 +1806,7 @@ export function AppsScreen() {
   const { data, mutate } = useAgentWorkspace();
   const [query, setQuery] = useState("");
   const [settings, setSettings] = useState(false);
-  const [name, setName] = useState(data?.identity.name || "CapyMate");
+  const [name, setName] = useState(data?.identity.name || "Capyo");
   const [tone, setTone] = useState(data?.identity.tone || "warm");
   const [avatar, setAvatar] = useState(data?.identity.avatar || "sky");
   const [showChatUpdates, setShowChatUpdates] = useState(data?.identity.showChatUpdates !== false);

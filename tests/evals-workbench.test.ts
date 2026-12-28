@@ -37,7 +37,7 @@ test("Eval Lab API loads all 11 suites, runs allowlisted eval live, collects mul
     const htmlRes = await server.app.request("/eval-dashboard");
     assert.equal(htmlRes.status, 200);
     const html = await htmlRes.text();
-    assert.ok(html.includes("CapyMate Eval"));
+    assert.ok(html.includes("Capyo Eval"));
     assert.ok(html.includes("setTheme('dark')"));
     assert.ok(html.includes("TTFT"));
     assert.equal((await server.app.request("/api/evals/overview")).status, 401);
