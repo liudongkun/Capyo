@@ -42,6 +42,10 @@ export interface Config {
   webDistDir?: string;
   allowSignup?: boolean;
   signupInviteCode?: string;
+  /** Free trial token pool granted per regular user (`0` disables free trial). */
+  freeTrialTokens?: number;
+  /** Optional free trial request cap per regular user (`0` = unlimited requests). */
+  freeTrialRequests?: number;
   model?: string;
   jevMode?: "off" | "sample" | "live";
   typesafeApiKey?: string;
@@ -123,6 +127,15 @@ function positiveIntEnv(name: string, fallback: number): number {
   }
   return parsed;
 }
+function nonNegativeIntEnv(name: string, fallback: number): number {
+  const raw = process.env[name]?.trim();
+  if (!raw) return fallback;
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < 0) {
+    throw new Error(`${name} must be a non-negative integer`);
+  }
+  return parsed;
+}
 
 export function readConfig(): Config {
   const mode = process.env.WORKSPACE_MODE ?? "sample";
@@ -172,6 +185,8 @@ export function readConfig(): Config {
       : undefined,
     allowSignup: process.env.ALLOW_SIGNUP !== "false",
     signupInviteCode: process.env.SIGNUP_INVITE_CODE?.trim() || undefined,
+    freeTrialTokens: nonNegativeIntEnv("FREE_TRIAL_TOKENS", 1_000_000),
+    freeTrialRequests: nonNegativeIntEnv("FREE_TRIAL_REQUESTS", 0),
     model: process.env.MODEL,
     jevMode,
     typesafeApiKey,

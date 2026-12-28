@@ -271,12 +271,18 @@ export async function createApp(
             tasks: taskList.length,
             memories: memoryList.length,
             files: fileList.length,
-            hasOwnKey: llmStatus.source === "byok",
-            llmProvider: llmStatus.source === "byok" ? llmStatus.provider : null,
-            llmModel: llmStatus.source === "byok" ? llmStatus.model : null,
+            hasOwnKey: llmStatus.hasOwnKey,
+            llmSource: llmStatus.source,
+            llmProvider: llmStatus.hasOwnKey ? llmStatus.provider : null,
+            llmModel: llmStatus.hasOwnKey ? llmStatus.model : null,
             requests: usage.requests,
             promptTokens: usage.promptTokens,
             completionTokens: usage.completionTokens,
+            trialTokenLimit: llmStatus.trial.tokenLimit,
+            trialTokensUsed: llmStatus.trial.tokensUsed,
+            trialTokensRemaining: llmStatus.trial.tokensRemaining,
+            trialRequestsUsed: llmStatus.trial.requestsUsed,
+            trialRequestLimit: llmStatus.trial.requestLimit,
             lastUsedAt: usage.lastUsedAt ?? null,
           },
         };
@@ -285,6 +291,10 @@ export async function createApp(
     return c.json({ users: enriched });
   });
   app.get("/api/auth/llm-key", async (c) => c.json(await agent.userLlm.status(c.get("owner"))));
+  app.post("/api/auth/llm-mode", async (c) => {
+    const { mode } = z.object({ mode: z.enum(["trial", "byok"]) }).parse(await c.req.json());
+    return c.json(await agent.userLlm.setMode(c.get("owner"), mode));
+  });
   app.put("/api/auth/llm-key", async (c) => {
     const body = z
       .object({
@@ -307,6 +317,21 @@ export async function createApp(
       })
       .parse(await c.req.json());
     return c.json(await agent.userLlm.testConnection(c.get("owner"), body));
+  });
+  app.patch("/api/admin/users/:username/quota", async (c) => {
+    await auth.requireAdmin(c.req.header("authorization"));
+    const body = z
+      .object({
+        addTokens: z.number().int().min(1).max(100_000_000).optional(),
+        tokenLimit: z.number().int().min(0).max(100_000_000).nullable().optional(),
+        requestLimit: z.number().int().min(0).max(100_000).nullable().optional(),
+      })
+      .parse(await c.req.json());
+    const users = await auth.listUsers();
+    const target = users.find((u) => u.username === c.req.param("username").trim().toLowerCase());
+    if (!target) throw new AppError("User not found.", 404);
+    const status = await agent.userLlm.setAdminQuota(target.userId, body);
+    return c.json({ username: target.username, status });
   });
   app.post("/api/admin/users", async (c) => {
     await auth.requireAdmin(c.req.header("authorization"));
@@ -576,6 +601,18 @@ export async function createApp(
     if (config.agentBackend === "model") {
       const llmTarget = await agent.userLlm.resolveForOwner(owner);
       if (!llmTarget) {
+        const llmStatus = await agent.userLlm.status(owner);
+        if (llmStatus.trial.exhausted) {
+          return c.json(
+            {
+              error:
+                "Your free trial token quota has been used up. Please add your own LLM API key in Settings → Account to continue.",
+              code: "free_quota_exhausted",
+              trial: llmStatus.trial,
+            },
+            402,
+          );
+        }
         return c.json(
           {
             error: "Please configure your own LLM API key in Settings → Account before chatting.",
@@ -584,7 +621,10 @@ export async function createApp(
           400,
         );
       }
-      if (llmTarget.source === "server" && !agentConfigured(config)) {
+      if (
+        (llmTarget.source === "server" || llmTarget.source === "trial") &&
+        !agentConfigured(config)
+      ) {
         throw new AppError(
           "Configure a model and provider API key, or add your own API key in Settings → Account.",
           503,

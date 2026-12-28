@@ -1283,6 +1283,7 @@ export class AgentService {
     });
     let text = "";
     let runError: string | undefined;
+    let lastUsage: Record<string, unknown> | undefined;
     await new Promise<void>((resolve, reject) => {
       const timeout = setTimeout(() => {
         reviewer.abortRun();
@@ -1308,6 +1309,14 @@ export class AgentService {
             ) {
               text += event.delta;
             }
+            if (
+              event.type === EventType.RUN_FINISHED &&
+              "usage" in event &&
+              event.usage &&
+              typeof event.usage === "object"
+            ) {
+              lastUsage = event.usage as Record<string, unknown>;
+            }
             if (event.type === EventType.RUN_ERROR && "message" in event) {
               runError = String(event.message);
             }
@@ -1322,6 +1331,26 @@ export class AgentService {
           },
         });
     });
+    const providerPrompt = Number(
+      lastUsage?.promptTokens ?? lastUsage?.inputTokens ?? lastUsage?.prompt_tokens ?? 0,
+    );
+    const providerCompletion = Number(
+      lastUsage?.completionTokens ?? lastUsage?.outputTokens ?? lastUsage?.completion_tokens ?? 0,
+    );
+    void this.userLlm
+      .recordUsage(owner, {
+        promptTokens:
+          Number.isFinite(providerPrompt) && providerPrompt > 0
+            ? providerPrompt
+            : Math.max(1, Math.round(reviewPrompt.length / 4)),
+        completionTokens:
+          Number.isFinite(providerCompletion) && providerCompletion > 0
+            ? providerCompletion
+            : Math.max(0, Math.round(text.length / 4)),
+        model: llmTarget.modelSpec,
+        source: llmTarget.source,
+      })
+      .catch(() => undefined);
     if (runError) return null;
     const trimmed = text.trim();
     return trimmed.length > 0 ? trimmed : null;

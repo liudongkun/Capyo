@@ -7,8 +7,12 @@ import {
   type SchemaInput,
   toolDefinition,
 } from "@tanstack/ai";
-import { type AnthropicChatModel, anthropicText } from "@tanstack/ai-anthropic";
-import { type GeminiTextModel, geminiText } from "@tanstack/ai-gemini";
+import {
+  type AnthropicChatModel,
+  anthropicText,
+  createAnthropicChat,
+} from "@tanstack/ai-anthropic";
+import { createGeminiChat, type GeminiTextModel, geminiText } from "@tanstack/ai-gemini";
 import {
   createOpenaiChatCompletions,
   type OpenAIChatModel,
@@ -28,6 +32,7 @@ import { resolveDomesticLlm } from "../localization/llm-providers.ts";
 import { attachTurnContext, createLoopGuard, wrapToolsWithGuard } from "./loop/core.ts";
 
 export interface LlmAdapterOverride {
+  protocol?: "openai" | "anthropic" | "gemini";
   modelId: string;
   baseURL: string;
   apiKey: string;
@@ -36,6 +41,20 @@ export interface LlmAdapterOverride {
 // Each provider SDK retries transient pre-stream failures up to MODEL_MAX_RETRIES times.
 export function resolveModelAdapter(spec: string, override?: LlmAdapterOverride) {
   if (override) {
+    if (override.protocol === "anthropic") {
+      return createAnthropicChat(override.modelId as AnthropicChatModel, override.apiKey, {
+        baseURL: override.baseURL.replace(/\/v1\/?$/, ""),
+        maxRetries: MODEL_MAX_RETRIES,
+      });
+    }
+    if (override.protocol === "gemini") {
+      return createGeminiChat(override.modelId as GeminiTextModel, override.apiKey, {
+        httpOptions: {
+          baseUrl: override.baseURL.replace(/\/v1beta\/?$/, ""),
+          retryOptions: { attempts: MODEL_MAX_RETRIES + 1 },
+        },
+      });
+    }
     return createOpenaiChatCompletions(override.modelId as OpenAIChatModel, override.apiKey, {
       baseURL: override.baseURL,
       maxRetries: MODEL_MAX_RETRIES,

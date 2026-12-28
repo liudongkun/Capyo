@@ -45,12 +45,15 @@ export async function executeModelTask(
   const config = service.config;
   const browserConfigured = !!(config.workerUrl && config.workerToken);
   const llmTarget = await service.userLlm.resolveForOwner(owner);
-  if (!llmTarget)
+  if (!llmTarget) {
+    const llmStatus = await service.userLlm.status(owner);
     return {
       status: "waiting_input",
-      question:
-        "Please configure your own LLM API key in Settings → Account to run this task, then reply ‘continue’.",
+      question: llmStatus.trial.exhausted
+        ? "Your free trial token quota has been used up. Please add your own LLM API key in Settings → Account, then reply ‘continue’."
+        : "Please configure your own LLM API key in Settings → Account to run this task, then reply ‘continue’.",
     };
+  }
   let task = initial;
   const feedResearch = typeof task.input.feedItemId === "string";
   const isSchedule = Boolean(task.input.schedule);
@@ -515,6 +518,7 @@ export async function executeModelTask(
   };
   let text = "";
   let runError: string | undefined;
+  let lastUsage: Record<string, unknown> | undefined;
   await new Promise<void>((resolve, reject) => {
     const timeout = setTimeout(() => {
       agent.abortRun();
@@ -535,6 +539,14 @@ export async function executeModelTask(
           typeof event.delta === "string"
         )
           text += event.delta;
+        if (
+          event.type === EventType.RUN_FINISHED &&
+          "usage" in event &&
+          event.usage &&
+          typeof event.usage === "object"
+        ) {
+          lastUsage = event.usage as Record<string, unknown>;
+        }
         if (event.type === EventType.RUN_ERROR && "message" in event)
           runError = String(event.message);
       },
@@ -550,6 +562,31 @@ export async function executeModelTask(
       },
     });
   });
+  const providerPrompt = Number(
+    lastUsage?.promptTokens ?? lastUsage?.inputTokens ?? lastUsage?.prompt_tokens ?? 0,
+  );
+  const providerCompletion = Number(
+    lastUsage?.completionTokens ?? lastUsage?.outputTokens ?? lastUsage?.completion_tokens ?? 0,
+  );
+  const estPrompt =
+    Number.isFinite(providerPrompt) && providerPrompt > 0
+      ? providerPrompt
+      : Math.max(
+          1,
+          Math.round((staticWorkerPrompt.length + userContentParts.join("\n").length) / 4),
+        );
+  const estCompletion =
+    Number.isFinite(providerCompletion) && providerCompletion > 0
+      ? providerCompletion
+      : Math.max(0, Math.round(text.length / 4));
+  void service.userLlm
+    .recordUsage(owner, {
+      promptTokens: estPrompt,
+      completionTokens: estCompletion,
+      model: llmTarget.modelSpec,
+      source: llmTarget.source,
+    })
+    .catch(() => undefined);
   if (runError) throw new Error(runError);
   if (text) await ctx.event("step", "Agent update", text.slice(0, 12000));
   return (

@@ -190,3 +190,199 @@ test("assertSafeLlmBaseUrl enforces HTTPS and blocks SSRF targets", () => {
   assert.throws(() => assertSafeLlmBaseUrl("https://192.168.1.1/v1"), /SSRF/);
   assert.throws(() => assertSafeLlmBaseUrl("https://169.254.169.254/latest/meta-data"), /SSRF/);
 });
+
+test("Free trial 1M token pool (unlimited turns), per-user isolation, global native protocols, and admin top-up", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "capymate-trial-"));
+  const db = await createStore();
+  t.after(async () => {
+    await db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const { app, agent } = await createApp(db, {
+    ...makeConfig(dir),
+    freeTrialTokens: 1_000_000,
+    freeTrialRequests: 0,
+  });
+
+  const adminRes = await (
+    await app.request("/api/auth/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: "admin1", password: "password123", displayName: "Admin" }),
+    })
+  ).json();
+  const momRes = await (
+    await app.request("/api/auth/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: "mom", password: "password456", displayName: "Mom" }),
+    })
+  ).json();
+  const dadRes = await (
+    await app.request("/api/auth/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: "dad", password: "password789", displayName: "Dad" }),
+    })
+  ).json();
+
+  // Brand-new regular user starts with 1M free tokens, unlimited turns, and onboarding prompt enabled.
+  const momInit = await (
+    await app.request("/api/auth/llm-key", {
+      headers: { Authorization: `Bearer ${momRes.token}` },
+    })
+  ).json();
+  assert.equal(momInit.source, "trial");
+  assert.equal(momInit.needsOnboarding, true);
+  assert.equal(momInit.trial.tokenLimit, 1_000_000);
+  assert.equal(momInit.trial.requestLimit, 0);
+  assert.equal(momInit.trial.active, true);
+  assert.equal(momInit.trial.exhausted, false);
+
+  const presetIds = momInit.presets.map((p: { id: string }) => p.id);
+  for (const id of [
+    "openai",
+    "anthropic",
+    "gemini",
+    "openrouter",
+    "groq",
+    "xai",
+    "deepseek",
+    "custom",
+  ]) {
+    assert.ok(presetIds.includes(id), `missing preset ${id}`);
+  }
+
+  // Choosing free trial clears onboarding flag.
+  const afterMode = await (
+    await app.request("/api/auth/llm-mode", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${momRes.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ mode: "trial" }),
+    })
+  ).json();
+  assert.equal(afterMode.needsOnboarding, false);
+  assert.equal(afterMode.source, "trial");
+  assert.equal((await agent.userLlm.resolveForOwner(momRes.user.userId))?.source, "trial");
+
+  // Debit mom's trial tokens across chat + subagent; dad stays completely isolated.
+  await agent.userLlm.recordUsage(momRes.user.userId, {
+    promptTokens: 600_000,
+    completionTokens: 400_000,
+    model: "deepseek/deepseek-chat",
+    source: "trial",
+  });
+  const dadStatus = await agent.userLlm.status(dadRes.user.userId);
+  assert.equal(dadStatus.trial.tokensUsed, 0);
+  assert.equal(dadStatus.trial.tokensRemaining, 1_000_000);
+
+  // Mom's 1M free quota is now exhausted -> resolver returns null and /api/chat/stream returns 402.
+  assert.equal(await agent.userLlm.resolveForOwner(momRes.user.userId), null);
+  const exhaustedChat = await app.request("/api/chat/stream", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${momRes.token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      threadId: "t-mom",
+      runId: "r-mom",
+      messages: [{ id: "m1", role: "user", content: "hi" }],
+      tools: [],
+      context: [],
+      state: {},
+    }),
+  });
+  assert.equal(exhaustedChat.status, 402);
+  const exhaustedJson = await exhaustedChat.json();
+  assert.equal(exhaustedJson.code, "free_quota_exhausted");
+  assert.equal(exhaustedJson.trial.tokensUsed, 1_000_000);
+
+  // Regular user cannot modify quota (403); admin can top up +1M for family in one click!
+  const forbiddenQuota = await app.request("/api/admin/users/mom/quota", {
+    method: "PATCH",
+    headers: {
+      Authorization: `Bearer ${momRes.token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ addTokens: 1_000_000 }),
+  });
+  assert.equal(forbiddenQuota.status, 403);
+
+  const topUp = await (
+    await app.request("/api/admin/users/mom/quota", {
+      method: "PATCH",
+      headers: {
+        Authorization: `Bearer ${adminRes.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ addTokens: 1_000_000 }),
+    })
+  ).json();
+  assert.equal(topUp.status.trial.tokenLimit, 2_000_000);
+  assert.equal(topUp.status.trial.tokensRemaining, 1_000_000);
+  assert.equal((await agent.userLlm.resolveForOwner(momRes.user.userId))?.source, "trial");
+
+  // International native protocols: Claude (anthropic) and Google Gemini (gemini) resolve natively,
+  // and BYOK usage never burns free trial tokens!
+  await app.request("/api/auth/llm-key", {
+    method: "PUT",
+    headers: {
+      Authorization: `Bearer ${dadRes.token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      provider: "anthropic",
+      model: "claude-sonnet-4-5-20250929",
+      apiKey: "sk-ant-secret-1234567890",
+    }),
+  });
+  const claudeTarget = await agent.userLlm.resolveForOwner(dadRes.user.userId);
+  assert.equal(claudeTarget?.source, "byok");
+  assert.equal(claudeTarget?.override?.protocol, "anthropic");
+
+  await agent.userLlm.recordUsage(dadRes.user.userId, {
+    promptTokens: 50_000,
+    completionTokens: 10_000,
+    model: "anthropic/claude-sonnet-4-5-20250929",
+    source: "byok",
+  });
+  assert.equal((await agent.userLlm.status(dadRes.user.userId)).trial.tokensUsed, 0);
+
+  await app.request("/api/auth/llm-key", {
+    method: "PUT",
+    headers: {
+      Authorization: `Bearer ${dadRes.token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      provider: "gemini",
+      model: "gemini-2.5-flash",
+      apiKey: "AIzaSyMockGeminiSecretKey9999",
+    }),
+  });
+  const geminiTarget = await agent.userLlm.resolveForOwner(dadRes.user.userId);
+  assert.equal(geminiTarget?.override?.protocol, "gemini");
+
+  // Admin can zero out dad's free quota; removing dad's key then leaves dad with source="none".
+  await app.request("/api/admin/users/dad/quota", {
+    method: "PATCH",
+    headers: {
+      Authorization: `Bearer ${adminRes.token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ tokenLimit: 0 }),
+  });
+  const afterDel = await (
+    await app.request("/api/auth/llm-key", {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${dadRes.token}` },
+    })
+  ).json();
+  assert.equal(afterDel.source, "none");
+  assert.equal(await agent.userLlm.resolveForOwner(dadRes.user.userId), null);
+});

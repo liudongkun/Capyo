@@ -52,8 +52,9 @@ import { Details } from "./src/details";
 import { initializeLanguage, t, useLanguage } from "./src/i18n";
 import { InterviewsScreen } from "./src/interviews";
 import { type LibraryCategory, LibraryScreen } from "./src/library-screen";
+import { formatTokenCount, LlmWelcomeModal, type UserLlmStatus } from "./src/llm-welcome-modal";
 import { BrowserScreen, CalendarScreen, FilesScreen, MailScreen } from "./src/screens";
-import { SettingsModal } from "./src/settings-modal";
+import { SettingsModal, type SettingsTab } from "./src/settings-modal";
 import { SpacesScreen } from "./src/spaces";
 import { useTheme } from "./src/theme";
 import { ThreadsProvider, ThreadsSheet, useFuseThread } from "./src/threads";
@@ -403,7 +404,7 @@ function WorkspaceShell({
 }) {
   useLanguage();
   const theme = useTheme();
-  const { workspace, section, navigate, open } = useWorkspace();
+  const { workspace, api, section, navigate, open } = useWorkspace();
   const { data } = useAgentWorkspace();
   const {
     selection,
@@ -418,11 +419,32 @@ function WorkspaceShell({
   const [focusDrawerSearch, setFocusDrawerSearch] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>("general");
+  const [llmStatus, setLlmStatus] = useState<UserLlmStatus | null>(null);
+  const [welcomeOpen, setWelcomeOpen] = useState(false);
   const [spacePlaceholderOpen, setSpacePlaceholderOpen] = useState(false);
   const [personaEditKind, setPersonaEditKind] = useState<PersonaEditKind>(null);
   const [personaRefreshToken, setPersonaRefreshToken] = useState(0);
   const [avatarHovered, setAvatarHovered] = useState(false);
   const [centerAvatarHovered, setCenterAvatarHovered] = useState(false);
+  const openSettingsTab = useCallback((initial: SettingsTab = "general") => {
+    setSettingsInitialTab(initial);
+    setSettingsOpen(true);
+  }, []);
+  useEffect(() => {
+    let active = true;
+    void api
+      .request<UserLlmStatus>("/api/auth/llm-key")
+      .then((res) => {
+        if (!active) return;
+        setLlmStatus(res);
+        if (res.needsOnboarding) setWelcomeOpen(true);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [api, data?.tasks.length]);
   useEffect(() => {
     if (Platform.OS === "web" && typeof document !== "undefined") {
       document.documentElement.style.colorScheme = theme.isDark ? "dark" : "light";
@@ -470,6 +492,7 @@ function WorkspaceShell({
         setSettingsOpen((prev) => !prev);
       } else if (event.key === "Escape") {
         setSettingsOpen(false);
+        setWelcomeOpen(false);
         setSpacePlaceholderOpen(false);
         setPersonaEditKind(null);
       }
@@ -676,7 +699,7 @@ function WorkspaceShell({
                   label="Settings"
                   shortcut="Ctrl+,"
                   active={settingsOpen}
-                  onPress={() => setSettingsOpen(true)}
+                  onPress={() => openSettingsTab("general")}
                 />
               </View>
             </View>
@@ -1016,6 +1039,71 @@ function WorkspaceShell({
                 }}
               >
                 <AgentStatus />
+                {llmStatus && !llmStatus.canUseServerKey && llmStatus.source === "trial" && (
+                  <View
+                    style={[
+                      s.between,
+                      {
+                        marginBottom: 8,
+                        paddingHorizontal: 12,
+                        paddingVertical: 6,
+                        borderRadius: 12,
+                        backgroundColor: theme.subtle,
+                        borderWidth: 1,
+                        borderColor: theme.line,
+                        gap: 8,
+                      },
+                    ]}
+                  >
+                    <Text style={[s.small, { color: theme.muted, flexShrink: 1 }]}>
+                      {t("Free trial: {0} / {1} left", {
+                        0: formatTokenCount(llmStatus.trial.tokensRemaining),
+                        1: formatTokenCount(llmStatus.trial.tokenLimit),
+                      })}
+                    </Text>
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => openSettingsTab("account")}
+                    >
+                      <Text style={[s.small, { color: colors.blueDark, fontWeight: "600" }]}>
+                        {t("Switch to own key")}
+                      </Text>
+                    </Pressable>
+                  </View>
+                )}
+                {llmStatus && !llmStatus.canUseServerKey && llmStatus.source === "none" && (
+                  <View
+                    style={[
+                      s.between,
+                      {
+                        marginBottom: 10,
+                        paddingHorizontal: 14,
+                        paddingVertical: 10,
+                        borderRadius: 14,
+                        backgroundColor: theme.isDark ? "rgba(234,179,8,0.12)" : "#FFFBEB",
+                        borderWidth: 1,
+                        borderColor: theme.isDark ? "rgba(234,179,8,0.35)" : "#FDE68A",
+                        gap: 10,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        s.small,
+                        { color: theme.isDark ? "#FDE68A" : "#92400E", flex: 1, fontWeight: "500" },
+                      ]}
+                    >
+                      {llmStatus.trial.exhausted
+                        ? t("Free trial exhausted · Add your own API key to continue")
+                        : t(
+                            "Please configure your own LLM API key in Settings → Account before chatting.",
+                          )}
+                    </Text>
+                    <Button small primary onPress={() => openSettingsTab("account")}>
+                      {t("Set API key")}
+                    </Button>
+                  </View>
+                )}
                 {richThreads ? (
                   <>
                     <ErrorNotice error={threadsError} />
@@ -1104,7 +1192,7 @@ function WorkspaceShell({
           {showInspector && (
             <CompanionPanel
               onClose={() => setInspectorOpen(false)}
-              onOpenSettings={() => setSettingsOpen(true)}
+              onOpenSettings={() => openSettingsTab("general")}
               onEditPersona={(kind) => setPersonaEditKind(kind)}
               refreshToken={personaRefreshToken}
             />
@@ -1142,9 +1230,20 @@ function WorkspaceShell({
         {!desktop && threadsOpen && <ThreadsSheet onClose={() => setThreadsOpen(false)} />}
         <SettingsModal
           visible={settingsOpen}
+          initialTab={settingsInitialTab}
           onClose={() => setSettingsOpen(false)}
           onSignOut={onSignOut}
           onOpenPersona={(kind) => setPersonaEditKind(kind)}
+          onLlmUpdated={setLlmStatus}
+        />
+        <LlmWelcomeModal
+          visible={welcomeOpen}
+          status={llmStatus}
+          onClose={() => setWelcomeOpen(false)}
+          onCompleted={(next) => {
+            setLlmStatus(next);
+            setWelcomeOpen(false);
+          }}
         />
         <PersonaEditorModal
           kind={personaEditKind}

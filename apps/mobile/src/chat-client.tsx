@@ -335,8 +335,18 @@ export function useLocalChatStream(threadId: string) {
       }
       if (!response.ok) {
         const txt = await response.text().catch(() => "");
+        let parsedError = txt;
+        let parsedCode: string | undefined;
+        try {
+          const json = JSON.parse(txt) as { error?: string; code?: string };
+          if (typeof json.error === "string" && json.error) parsedError = json.error;
+          if (typeof json.code === "string" && json.code) parsedCode = json.code;
+        } catch {
+          // Plain-text error body.
+        }
         throw new ConversationTurnError(
-          new Error(txt || `Chat request failed (HTTP ${response.status})`),
+          new Error(parsedError || `Chat request failed (HTTP ${response.status})`),
+          parsedCode,
         );
       }
 

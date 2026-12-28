@@ -896,12 +896,15 @@ export class ConversationAgent {
             // Dynamic timestamps, recalled memories, and curated MEMORY.md stay in trailing <turn_context>.
             const llmTarget = await this.service.userLlm.resolveForOwner(this.owner);
             if (!llmTarget) {
+              const llmStatus = await this.service.userLlm.status(this.owner);
               subscriber.next({
                 type: EventType.RUN_ERROR,
                 threadId: input.threadId,
                 runId: input.runId,
-                message:
-                  "Please configure your own LLM API key in Settings → Account before chatting.",
+                code: llmStatus.trial.exhausted ? "free_quota_exhausted" : "byok_key_required",
+                message: llmStatus.trial.exhausted
+                  ? "Your free trial token quota has been used up. Please add your own LLM API key in Settings → Account to continue."
+                  : "Please configure your own LLM API key in Settings → Account before chatting.",
               });
               subscriber.complete();
               return;
@@ -971,16 +974,33 @@ export class ConversationAgent {
                     else seenToolSignatures.add(sig);
                   } else if (event.type === EventType.RUN_FINISHED) {
                     recordTurnTrace("ok");
-                    const approxPromptTokens = Math.max(
-                      1,
-                      Math.round(JSON.stringify(prepared.messages).length / 4),
+                    const evUsage =
+                      "usage" in event && event.usage && typeof event.usage === "object"
+                        ? (event.usage as Record<string, unknown>)
+                        : undefined;
+                    const providerPrompt = Number(
+                      evUsage?.promptTokens ?? evUsage?.inputTokens ?? evUsage?.prompt_tokens ?? 0,
                     );
-                    const approxCompletionTokens = Math.max(0, Math.round(outputText.length / 4));
+                    const providerCompletion = Number(
+                      evUsage?.completionTokens ??
+                        evUsage?.outputTokens ??
+                        evUsage?.completion_tokens ??
+                        0,
+                    );
+                    const approxPromptTokens =
+                      Number.isFinite(providerPrompt) && providerPrompt > 0
+                        ? providerPrompt
+                        : Math.max(1, Math.round(JSON.stringify(prepared.messages).length / 4));
+                    const approxCompletionTokens =
+                      Number.isFinite(providerCompletion) && providerCompletion > 0
+                        ? providerCompletion
+                        : Math.max(0, Math.round(outputText.length / 4));
                     void this.service.userLlm
                       .recordUsage(this.owner, {
                         promptTokens: approxPromptTokens,
                         completionTokens: approxCompletionTokens,
                         model: activeModelSpec,
+                        source: llmTarget.source,
                       })
                       .catch(() => undefined);
                     if (latestText.trim()) {

@@ -1639,4 +1639,46 @@ export const zhCN: Record<string, string> = {
   Tasks: "任务",
   "Please configure your own LLM API key in Settings → Account before chatting.":
     "请先在「设置 → 账户」中填写你自己的模型 API Key 后再对话。",
+  "Your free trial token quota has been used up. Please add your own LLM API key in Settings → Account to continue.":
+    "你的免费体验 Token 额度已用完。请前往「设置 → 账户」填写自己的模型 API Key 即可继续无限使用。",
+  "Choose your AI model access": "选择你的 AI 模型使用方式",
+  "Your data, memory and API key are strictly isolated to your own account.":
+    "你的对话、记忆与 API Key 均按账号严格隔离，仅你本人可见。",
+  "Start with {0} free tokens": "先免费体验（赠送 {0} Tokens）",
+  "No API key needed yet. Unlimited turns within your free token pool (supports chat & background subagents). Switch to your own API key anytime in Settings → Account.":
+    "暂无需填写 API Key，额度内不限对话次数（支持主对话与后台子任务）。用完或随时可在「设置 → 账户」切换为自己的 API Key。",
+  "Use free trial now": "立即使用免费额度",
+  "Free trial activated. You can switch to your own API key anytime in Settings.":
+    "已开启免费额度体验，随时可在「设置 → 账户」切换为自己的 API Key。",
+  "Bring your own API key (unlimited)": "使用自己的 API Key（无限用）",
+  "Configure key": "填写 Key",
+  "Supports OpenAI, native Claude & Gemini, OpenRouter, Groq, xAI, DeepSeek, Qwen, Doubao, Zhipu, Kimi, SiliconFlow, and any OpenAI-compatible HTTPS relay.":
+    "全面兼容 OpenAI、原生 Claude 与 Gemini、OpenRouter、Groq、xAI、DeepSeek、通义千问、火山豆包、智谱 GLM、Kimi、硅基流动，以及任意 OpenAI 兼容 HTTPS 中转接口。",
+  "International providers": "国际主流（含原生协议）",
+  "Domestic providers": "国内主流",
+  "Universal / Relay": "通用 / 中转接口",
+  "Google AI Studio offers free tier": "提示：Google AI Studio 提供免费 API 额度",
+  "One key for Claude, GPT, Gemini & more":
+    "提示：一个 Key 可调用 Claude / GPT / Gemini 等主流模型",
+  "Works with One-API, New-API, or any OpenAI-compatible HTTPS relay":
+    "支持 One-API / New-API 或任意 OpenAI 兼容 HTTPS 接口",
+  "Custom HTTPS base URL (optional)": "自定义 HTTPS 接口地址（可选，留空走官方地址）",
+  "Save & start": "保存并启用",
+  "Free trial active": "免费体验中",
+  "Free quota exhausted": "免费额度已用完",
+  "Free trial quota": "免费体验额度",
+  "Own API key": "自带 API Key",
+  "Used {0} / {1} tokens · {2} left": "已用 {0} / {1} tokens · 剩余 {2}",
+  "Free trial: {0} / {1} left": "免费额度剩余：{0} / {1} tokens",
+  "Switch to own key": "填写自有 Key",
+  "Free trial exhausted · Add your own API key to continue":
+    "免费额度已用完 · 填写你自己的 API Key 即可继续无限使用",
+  "Set API key": "去填写 Key",
+  "Switched to free trial mode.": "已切换为免费体验额度模式。",
+  "Switched to own API key mode.": "已切换为自有 API Key 模式。",
+  "Quota updated.": "免费额度已更新。",
+  "+1M tokens": "+100万",
+  "Clear quota": "清零",
+  "Free quota": "免费额度",
+  "Free trial": "免费体验",
 };

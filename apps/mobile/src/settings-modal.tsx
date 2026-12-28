@@ -22,6 +22,7 @@ import type { WikiOverview } from "../../../packages/domain/src/wiki";
 import { useAgentWorkspace } from "./agent-workspace";
 import { type AuthIdentity, type AuthUser, getApiUrl } from "./api";
 import { setLanguage, t, useLanguage } from "./i18n";
+import { formatTokenCount, ProviderPresetPicker, type UserLlmStatus } from "./llm-welcome-modal";
 import { ConnectionsScreen } from "./screens";
 import { ACCENT_OPTIONS, setAccentId, setThemeMode, type ThemeMode, useTheme } from "./theme";
 import { Button, CheckRow, colors, ErrorNotice, Field, Mascot, s } from "./ui";
@@ -60,12 +61,14 @@ export function SettingsModal({
   onClose,
   onSignOut,
   onOpenPersona,
+  onLlmUpdated,
 }: {
   visible: boolean;
   initialTab?: SettingsTab;
   onClose: () => void;
   onSignOut: () => void;
   onOpenPersona: (kind: "soul" | "memory") => void;
+  onLlmUpdated?: (status: UserLlmStatus) => void;
 }) {
   const language = useLanguage();
   const theme = useTheme();
@@ -98,29 +101,19 @@ export function SettingsModal({
       memories: number;
       files: number;
       hasOwnKey: boolean;
+      llmSource: "byok" | "trial" | "server" | "none";
       llmProvider: string | null;
       llmModel: string | null;
       requests: number;
       promptTokens: number;
       completionTokens: number;
+      trialTokenLimit: number;
+      trialTokensUsed: number;
+      trialTokensRemaining: number;
+      trialRequestsUsed: number;
+      trialRequestLimit: number;
       lastUsedAt: string | null;
     };
-  };
-  type UserLlmStatus = {
-    configured: boolean;
-    source: "byok" | "server" | "none";
-    canUseServerKey: boolean;
-    provider: string;
-    model: string;
-    baseUrl: string;
-    keyPreview: string | null;
-    updatedAt: string | null;
-    presets: Array<{
-      id: string;
-      displayName: string;
-      defaultBaseUrl: string;
-      defaultModel: string;
-    }>;
   };
   const [users, setUsers] = useState<ManagedUser[]>([]);
   const [llmStatus, setLlmStatus] = useState<UserLlmStatus | null>(null);
@@ -206,9 +199,10 @@ export function SettingsModal({
           setMe(identity);
           if (llm) {
             setLlmStatus(llm);
+            onLlmUpdated?.(llm);
             setLlmProvider(llm.provider || "deepseek");
             setLlmModel(llm.model || "deepseek-chat");
-            setLlmBaseUrl(llm.source === "byok" ? llm.baseUrl : "");
+            setLlmBaseUrl(llm.hasOwnKey ? llm.baseUrl : "");
             setLlmApiKey("");
             setLlmTestResult("");
           }
@@ -241,8 +235,43 @@ export function SettingsModal({
         "PUT",
       );
       setLlmStatus(next);
+      onLlmUpdated?.(next);
       setLlmApiKey("");
       notify(t("API key saved securely."));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function switchBillingMode(mode: "trial" | "byok") {
+    setBusy(true);
+    setError("");
+    try {
+      const next = await api.request<UserLlmStatus>("/api/auth/llm-mode", { mode });
+      setLlmStatus(next);
+      onLlmUpdated?.(next);
+      notify(
+        mode === "trial" ? t("Switched to free trial mode.") : t("Switched to own API key mode."),
+      );
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function patchUserQuota(
+    username: string,
+    body: { addTokens?: number; tokenLimit?: number | null },
+  ) {
+    setBusy(true);
+    setError("");
+    try {
+      await api.request(`/api/admin/users/${encodeURIComponent(username)}/quota`, body, "PATCH");
+      await reloadUsers();
+      notify(t("Quota updated."));
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -285,6 +314,7 @@ export function SettingsModal({
     try {
       const next = await api.request<UserLlmStatus>("/api/auth/llm-key", undefined, "DELETE");
       setLlmStatus(next);
+      onLlmUpdated?.(next);
       setLlmApiKey("");
       setLlmBaseUrl("");
       notify(t("API key removed."));
@@ -1014,7 +1044,7 @@ export function SettingsModal({
                             color:
                               llmStatus?.source === "byok"
                                 ? "#22A06B"
-                                : llmStatus?.source === "server"
+                                : llmStatus?.source === "trial" || llmStatus?.source === "server"
                                   ? colors.blueDark
                                   : colors.danger,
                           },
@@ -1022,68 +1052,154 @@ export function SettingsModal({
                       >
                         {llmStatus?.source === "byok"
                           ? `${t("Own key active")} (${llmStatus.keyPreview ?? ""})`
-                          : llmStatus?.source === "server"
-                            ? t("Using server key (admin)")
-                            : t("Key required")}
+                          : llmStatus?.source === "trial"
+                            ? t("Free trial active")
+                            : llmStatus?.source === "server"
+                              ? t("Using server key (admin)")
+                              : llmStatus?.trial.exhausted
+                                ? t("Free quota exhausted")
+                                : t("Key required")}
                       </Text>
                     </View>
-                    <Text style={[s.small, { color: theme.muted }]}>
-                      {t(
-                        "Encrypted with AES-256-GCM. Regular accounts must supply their own key instead of using the server owner's quota.",
-                      )}
-                    </Text>
-                    <View style={[s.row, { flexWrap: "wrap", gap: 6 }]}>
-                      {(llmStatus?.presets ?? []).map((p) => {
-                        const selected = llmProvider === p.id;
-                        return (
-                          <Pressable
-                            key={p.id}
-                            accessibilityRole="button"
-                            onPress={() => {
-                              setLlmProvider(p.id);
-                              if (p.defaultModel) setLlmModel(p.defaultModel);
-                              if (p.id !== "custom") setLlmBaseUrl("");
+
+                    {llmStatus && !llmStatus.canUseServerKey && llmStatus.trial.enabled && (
+                      <View
+                        style={{
+                          backgroundColor: theme.surface,
+                          borderRadius: 12,
+                          padding: 12,
+                          gap: 8,
+                          borderWidth: 1,
+                          borderColor: theme.line,
+                        }}
+                      >
+                        <View style={s.between}>
+                          <Text style={{ fontSize: 12.5, fontWeight: "600", color: theme.text }}>
+                            {t("Free trial quota")}
+                          </Text>
+                          <Text style={[s.small, { color: theme.muted }]}>
+                            {t("Used {0} / {1} tokens · {2} left", {
+                              0: formatTokenCount(llmStatus.trial.tokensUsed),
+                              1: formatTokenCount(llmStatus.trial.tokenLimit),
+                              2: formatTokenCount(llmStatus.trial.tokensRemaining),
+                            })}
+                          </Text>
+                        </View>
+                        <View
+                          style={{
+                            height: 6,
+                            borderRadius: 99,
+                            backgroundColor: theme.subtle,
+                            overflow: "hidden",
+                          }}
+                        >
+                          <View
+                            style={{
+                              height: "100%",
+                              width: `${Math.min(
+                                100,
+                                Math.round(
+                                  (llmStatus.trial.tokensUsed /
+                                    Math.max(1, llmStatus.trial.tokenLimit)) *
+                                    100,
+                                ),
+                              )}%`,
+                              backgroundColor: llmStatus.trial.exhausted
+                                ? colors.danger
+                                : colors.blueDark,
                             }}
+                          />
+                        </View>
+                        <View style={[s.row, { gap: 6, flexWrap: "wrap" }]}>
+                          <Pressable
+                            accessibilityRole="button"
+                            disabled={busy || llmStatus.trial.exhausted}
+                            onPress={() => void switchBillingMode("trial")}
                             style={{
                               paddingHorizontal: 10,
                               paddingVertical: 5,
-                              borderRadius: 12,
-                              backgroundColor: selected ? theme.active : theme.surface,
+                              borderRadius: 10,
+                              backgroundColor:
+                                llmStatus.source === "trial" ? theme.active : theme.subtle,
                               borderWidth: 1,
-                              borderColor: selected ? colors.blueDark : theme.line,
+                              borderColor:
+                                llmStatus.source === "trial" ? colors.blueDark : theme.line,
+                              opacity: llmStatus.trial.exhausted ? 0.45 : 1,
                             }}
                           >
-                            <Text
-                              style={{
-                                fontSize: 12,
-                                fontWeight: selected ? "600" : "500",
-                                color: selected ? theme.text : theme.muted,
-                              }}
-                            >
-                              {p.id === "custom" ? t("Custom") : p.id.toUpperCase()}
+                            <Text style={{ fontSize: 12, fontWeight: "600", color: theme.text }}>
+                              {t("Free trial")}
                             </Text>
                           </Pressable>
-                        );
-                      })}
-                    </View>
+                          <Pressable
+                            accessibilityRole="button"
+                            disabled={busy}
+                            onPress={() => void switchBillingMode("byok")}
+                            style={{
+                              paddingHorizontal: 10,
+                              paddingVertical: 5,
+                              borderRadius: 10,
+                              backgroundColor:
+                                llmStatus.source === "byok" ? theme.active : theme.subtle,
+                              borderWidth: 1,
+                              borderColor:
+                                llmStatus.source === "byok" ? colors.blueDark : theme.line,
+                            }}
+                          >
+                            <Text style={{ fontSize: 12, fontWeight: "600", color: theme.text }}>
+                              {t("Own API key")}
+                            </Text>
+                          </Pressable>
+                        </View>
+                      </View>
+                    )}
+
+                    <Text style={[s.small, { color: theme.muted }]}>
+                      {t(
+                        "Supports OpenAI, native Claude & Gemini, OpenRouter, Groq, xAI, DeepSeek, Qwen, Doubao, Zhipu, Kimi, SiliconFlow, and any OpenAI-compatible HTTPS relay.",
+                      )}
+                    </Text>
+                    <ProviderPresetPicker
+                      presets={llmStatus?.presets ?? []}
+                      selectedId={llmProvider}
+                      onSelect={(p) => {
+                        setLlmProvider(p.id);
+                        if (p.defaultModel) setLlmModel(p.defaultModel);
+                        if (p.id !== "custom") setLlmBaseUrl("");
+                        setLlmTestResult("");
+                      }}
+                    />
+                    {!!llmStatus?.presets.find((p) => p.id === llmProvider)?.hint && (
+                      <Text style={[s.small, { color: colors.blueDark }]}>
+                        {t(llmStatus.presets.find((p) => p.id === llmProvider)?.hint || "")}
+                      </Text>
+                    )}
                     <Field
                       label={t("Model ID")}
                       value={llmModel}
                       onChangeText={setLlmModel}
                       autoCapitalize="none"
                       autoCorrect={false}
-                      placeholder="deepseek-chat"
+                      placeholder={
+                        llmStatus?.presets.find((p) => p.id === llmProvider)?.defaultModel ||
+                        "deepseek-chat"
+                      }
                     />
-                    {llmProvider === "custom" && (
-                      <Field
-                        label={t("HTTPS base URL")}
-                        value={llmBaseUrl}
-                        onChangeText={setLlmBaseUrl}
-                        autoCapitalize="none"
-                        autoCorrect={false}
-                        placeholder="https://api.example.com/v1"
-                      />
-                    )}
+                    <Field
+                      label={
+                        llmProvider === "custom"
+                          ? t("HTTPS base URL")
+                          : t("Custom HTTPS base URL (optional)")
+                      }
+                      value={llmBaseUrl}
+                      onChangeText={setLlmBaseUrl}
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      placeholder={
+                        llmStatus?.presets.find((p) => p.id === llmProvider)?.defaultBaseUrl ||
+                        "https://api.example.com/v1"
+                      }
+                    />
                     <Field
                       label={t("API key")}
                       value={llmApiKey}
@@ -1104,19 +1220,19 @@ export function SettingsModal({
                       <Button
                         small
                         primary
-                        disabled={busy || (!llmApiKey.trim() && llmStatus?.source !== "byok")}
+                        disabled={busy || (!llmApiKey.trim() && !llmStatus?.hasOwnKey)}
                         onPress={() => void saveUserLlmKey()}
                       >
                         {t("Save")}
                       </Button>
                       <Button
                         small
-                        disabled={busy || (!llmApiKey.trim() && llmStatus?.source !== "byok")}
+                        disabled={busy || (!llmApiKey.trim() && !llmStatus?.hasOwnKey)}
                         onPress={() => void testUserLlmKey()}
                       >
                         {t("Test connection")}
                       </Button>
-                      {llmStatus?.source === "byok" && (
+                      {llmStatus?.hasOwnKey && (
                         <Button small disabled={busy} onPress={() => void clearUserLlmKey()}>
                           {t("Remove key")}
                         </Button>
@@ -1289,23 +1405,54 @@ export function SettingsModal({
                                   <Text style={[s.small, { color: theme.muted }]}>
                                     {t(u.role === "admin" ? "Admin" : "User")} ·{" "}
                                     {t(u.status === "active" ? "Active" : "Disabled")} ·{" "}
-                                    {u.stats?.hasOwnKey
+                                    {u.stats?.llmSource === "byok"
                                       ? `${u.stats.llmProvider}/${u.stats.llmModel}`
-                                      : u.role === "admin"
-                                        ? t("Server key")
-                                        : t("No key")}
+                                      : u.stats?.llmSource === "trial"
+                                        ? t("Free trial")
+                                        : u.role === "admin"
+                                          ? t("Server key")
+                                          : t("Free quota exhausted")}
                                   </Text>
                                   {u.stats && (
                                     <Text style={[s.small, { color: theme.muted }]}>
                                       {t("Threads")}: {u.stats.threads} · {t("Tasks")}:{" "}
                                       {u.stats.tasks} · {t("Memories")}: {u.stats.memories} ·{" "}
-                                      {t("Files")}: {u.stats.files} · {t("Calls")}:{" "}
-                                      {u.stats.requests} · ≈
-                                      {u.stats.promptTokens + u.stats.completionTokens} tok
+                                      {t("Calls")}: {u.stats.requests} · ≈
+                                      {formatTokenCount(
+                                        u.stats.promptTokens + u.stats.completionTokens,
+                                      )}{" "}
+                                      tok
+                                      {u.role !== "admin"
+                                        ? ` · ${t("Free quota")}: ${formatTokenCount(u.stats.trialTokensUsed)}/${formatTokenCount(u.stats.trialTokenLimit)}`
+                                        : ""}
                                     </Text>
                                   )}
                                 </View>
                                 <View style={[s.row, { gap: 6, flexWrap: "wrap" }]}>
+                                  {u.role !== "admin" && (
+                                    <>
+                                      <Button
+                                        small
+                                        disabled={busy}
+                                        onPress={() =>
+                                          void patchUserQuota(u.username, {
+                                            addTokens: 1_000_000,
+                                          })
+                                        }
+                                      >
+                                        {t("+1M tokens")}
+                                      </Button>
+                                      <Button
+                                        small
+                                        disabled={busy}
+                                        onPress={() =>
+                                          void patchUserQuota(u.username, { tokenLimit: 0 })
+                                        }
+                                      >
+                                        {t("Clear quota")}
+                                      </Button>
+                                    </>
+                                  )}
                                   <Button
                                     small
                                     disabled={busy || u.userId === me.owner}
