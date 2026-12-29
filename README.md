@@ -1,99 +1,65 @@
+# Capyo — Your personal AI butler, always on call
+
 <div align="center">
 
-<br />
-
-<img src="./docs/assets/capybara.png" alt="Capyo" width="68" height="68" align="absmiddle" />
-&nbsp;&nbsp;
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/logo-dark.svg" />
-  <source media="(prefers-color-scheme: light)" srcset="./docs/assets/logo-light.svg" />
-  <img alt="Capyo" src="./docs/assets/logo-light.svg" width="156" align="absmiddle" />
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/banner-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="./docs/assets/banner-light.png" />
+  <img src="./docs/assets/banner-light.png" alt="Capyo — Stay calm. Get it done." width="100%" />
 </picture>
 
 <br />
 <br />
 
-### 你的常驻个人 AI 管家。
-
-记住你的习惯，关掉页面也在后台把事办妥，只有值得说的才打扰你。<br />
-支持 Web 与 iOS，可直接使用云端版，或一键自托管到自己的服务器。
-
-<br />
-
-<a href="https://capyo.dev">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/btn-live-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="./docs/assets/btn-live.svg" />
-    <img src="./docs/assets/btn-live.svg" alt="立即体验 capyo.dev" height="42" />
-  </picture>
-</a>
+[![live](https://img.shields.io/badge/live-capyo.dev-16A34A?style=flat-square)](https://capyo.dev)
+[![node](https://img.shields.io/badge/node-%3E%3D24.0.0-3B82F6?style=flat-square)](https://nodejs.org)
+[![license](https://img.shields.io/badge/license-MIT-EAB308?style=flat-square)](./LICENSE)
+[![models](https://img.shields.io/badge/models-13%2B%20providers-6366F1?style=flat-square)](#global-models--byok)
+[![self-hosted](https://img.shields.io/badge/deploy-self--hosted%20%7C%20cloud-0F172A?style=flat-square)](#quick-start)
 
 <br />
 
-[快速自托管](#快速自托管) · [核心架构](#三层-loop-与工程架构) · [评测看板](https://capyo.dev/eval-dashboard) · [变更清单](./docs/CHANGES_FROM_UPSTREAM.zh-CN.md) · [English Upstream](./README.upstream.md)
+**English** · [简体中文](./README.zh-CN.md) · [Upstream OpenFuse](./README.upstream.md)
 
 <br />
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/hero-dark.svg" />
-  <source media="(prefers-color-scheme: light)" srcset="./docs/assets/hero-light.svg" />
-  <img src="./docs/assets/hero-light.svg" alt="Capyo — Your calm personal AI butler on Web and Mobile" width="100%" />
-</picture>
+<a href="https://capyo.dev"><img src="https://img.shields.io/badge/TRY%20CAPYO.DEV-2563EB?style=for-the-badge" alt="Try capyo.dev" height="34" /></a>&nbsp;
+<a href="#quick-start"><img src="https://img.shields.io/badge/QUICK%20START-5865F2?style=for-the-badge" alt="Quick Start" height="34" /></a>&nbsp;
+<a href="https://capyo.dev/eval-dashboard"><img src="https://img.shields.io/badge/EVAL%20DASHBOARD-111827?style=for-the-badge" alt="Eval Dashboard" height="34" /></a>
 
 </div>
 
 <br />
 
-## 为什么做 Capyo
+Capyo is an open-source personal AI butler that runs live at **[capyo.dev](https://capyo.dev)** or on your own hardware, with native Web and iOS apps. Unlike stateless chatboxes that stop the moment you close a tab, Capyo remembers your preferences (`SOUL.md` & `MEMORY.md`), spawns isolated background subagents with live context forks, runs deterministic 0-token schedules, and only interrupts you when something actually deserves your attention.
 
-普通聊天机器人只在你盯着输入框时才工作，关掉网页就断线，也不记得你的长期偏好。**Capyo** 围绕「持续在线的个人管家」重新设计了整套运行方式：
+**Yours, with no catch.** Every account has strict per-user isolation for threads, memory, tasks, files, and `AES-256-GCM` encrypted credentials. New sign-ups start with **1,000,000 free trial tokens** (unlimited turns) out of the box, and you can switch to your own API key anytime across **13+ global and domestic providers** — OpenAI, native Claude & Gemini, OpenRouter, Groq, xAI, DeepSeek, Qwen, Doubao, Zhipu GLM, Kimi, SiliconFlow, or any OpenAI-compatible HTTPS relay. High-risk actions like sending mail or changing calendar events are enforced by code-level approval gates and optimistic version guards (`409`).
 
-<table>
-<tr>
-<td width="50%" valign="top">
-
-### 后台持续办事，而不是只给建议
-把调研、整理空间、文件处理交给独立的后台子智能体执行；支持中途暂停、补充指令与恢复。定时提醒在纯提醒模式下 **0 Token 消耗**，到点自动汇报。
-
-</td>
-<td width="50%" valign="top">
-
-### 越用越懂你，知识沉淀为你的 Wiki
-区分长期偏好（`SOUL.md` / `MEMORY.md`）、阶段情景与当前任务状态；内置可选的 **Obsidian 兼容 LLM Wiki**，把零散笔记自动编译为双向链接的知识页。
-
-</td>
-</tr>
-<tr>
-<td width="50%" valign="top">
-
-### 全球模型自由，100 万 Tokens 零门槛开聊
-新注册账号默认赠送 **1,000,000 免费体验 Tokens**（不限次数），同时随时可切到你自己的加密 API Key（BYOK）：原生兼容 **OpenAI、Claude、Gemini、OpenRouter、Groq、xAI、DeepSeek、通义千问、火山豆包、智谱 GLM、Kimi、硅基流动** 及任意 OpenAI 兼容 HTTPS 接口。
-
-</td>
-<td width="50%" valign="top">
-
-### 多账号严格隔离，高风险操作必须审批
-每个注册账号独立隔离对话、记忆、任务、文件与 `AES-256-GCM` 加密密钥；外部发信与日程修改强制走审批门禁与资源版本校验，绝不越权、不重复写入。
-
-</td>
-</tr>
-</table>
+**Built on OpenFuse, engineered for production.** Capyo is an MIT-licensed fork of [CopilotKit/openfuse](https://github.com/CopilotKit/openfuse) rebuilt around a thin Hono `streamSSE` runtime (-36.3% web bundle), a three-layer shared agent loop (`@tanstack/ai`), streaming fan-in with read-only main-brain verification, an optional Obsidian-compatible LLM Wiki, and a 10-state reactive plush companion. See the full diff from upstream in [CHANGES_FROM_UPSTREAM.zh-CN.md](./docs/CHANGES_FROM_UPSTREAM.zh-CN.md).
 
 <br />
 
-## 在线体验
-
-- **Web / 移动端浏览器**：直接访问 **[https://capyo.dev](https://capyo.dev)**
-- **实时观测与评测台**：**[https://capyo.dev/eval-dashboard](https://capyo.dev/eval-dashboard)**
-- **新用户上手**：注册登录后可先领取免费体验额度直接对话，或前往 **「设置 → 账户」** 绑定你自己的任意国内外模型 API Key（管理员可在后台按用户查看用量并随时续额）。
+<div align="center">
+  <img src="./docs/assets/showcase-en.png" alt="Capyo workspace with streaming fan-in, companion memory panel, and background subagent harness" width="100%" />
+</div>
 
 <br />
 
-## 快速自托管
+## Live Companion & Global Models
 
-支持 **单机开发**、**Docker Compose** 或 **云端托管（Neon PostgreSQL + Upstash Redis + Cloudflare Tunnel）**。
+<a id="global-models--byok"></a>
 
-### 方式一：本地开发（Node 24 + pnpm 11.19.0）
+- **10-State Reactive Companion**: Capyo reflects real runtime signals across every header and panel — `working` (glasses + laptop), `listening` (voice mic), `thinking` (pre-token reasoning), `searching` (magnifying glass on web/mail/wiki lookups), `creating` (streaming output & space builder), `celebrate` (task just finished), `resting` (awaiting review / post-task tea), `error` (friendly fallback), `sleeping` (offline / 15-min idle), and `idle`.
+- **1,000,000 Free Trial Tokens + Global BYOK**: Try immediately with zero key setup, or configure your own encrypted key in **Settings → Account**. Native SDK adapters handle OpenAI, Anthropic Claude, and Google Gemini directly alongside OpenRouter, Groq, xAI, DeepSeek, Qwen, Doubao, Zhipu, Kimi, SiliconFlow, and custom HTTPS relays.
+- **Persistent Memory & LLM Wiki**: Separates long-term persona (`SOUL.md`), structured facts (`MEMORY.md`), episodic summaries, and an optional Obsidian-compatible bidirectional Wiki.
+
+<br />
+
+## Quick Start
+
+Run locally with **Node 24 + pnpm 11.19.0**, deploy via **Docker Compose**, or host on cloud PostgreSQL (Neon) + Redis (Upstash) + Cloudflare Tunnel.
+
+### Local Development
 
 ```bash
 git clone https://github.com/liudongkun/Capyo.git
@@ -101,14 +67,14 @@ cd Capyo
 cp .env.example .env
 pnpm install --frozen-lockfile
 
-# 终端 1：启动 API + 后台任务循环 (:8787)
+# Terminal 1: API server + background task loop (:8787)
 pnpm dev
 
-# 终端 2：启动 Web 前端 (:8081)
+# Terminal 2: Web client (:8081)
 pnpm dev:web
 ```
 
-### 方式二：Docker Compose 一键部署
+### Docker Compose (Single-Port Production)
 
 ```bash
 EXPO_PUBLIC_API_URL=same-origin pnpm build:web
@@ -116,33 +82,33 @@ cp .env.docker.example .env
 docker compose up -d --build
 ```
 
-> 使用云端 PostgreSQL（如 Neon）与 Redis（如 Upstash）时，在 `.env` 配置 `DATABASE_URL`、`DIRECT_URL`、`REDIS_URL`，运行一次 `pnpm db:migrate` 与 `pnpm db:check` 即可；默认启用单端口托管（`WEB_DIST_DIR=apps/mobile/dist/web`）与 `FREE_TRIAL_TOKENS=1000000`。
+> For managed Postgres/Redis (e.g. Neon + Upstash), configure `DATABASE_URL`, `DIRECT_URL`, and `REDIS_URL` in `.env`, then run `pnpm db:migrate` and `pnpm db:check`. Single-port web hosting (`WEB_DIST_DIR=apps/mobile/dist/web`) and `FREE_TRIAL_TOKENS=1000000` work out of the box.
 
 <br />
 
-## 三层 Loop 与工程架构
+## Three-Layer Loop Architecture
 
-Capyo 并非一堆独立脚本，而是 **1 套共享 Loop 内核（`@tanstack/ai` + `engine/loop/core.ts`）+ 2 条安全轨（实时聊天轨 / 后台持久化任务轨）+ 7 个声明式角色配置**，在三个时间尺度上嵌套运行：
+Capyo runs **1 shared loop kernel (`@tanstack/ai` + `engine/loop/core.ts`)**, **2 safety rails (interactive chat rail / durable background task rail)**, and **7 declarative subagent profiles** nested across three time horizons:
 
 ```mermaid
 flowchart TB
-  User["Web / iOS (Expo React Native)<br/>原生 Hono streamSSE · 多账号隔离 · BYOK 加密"]
+  User["Web / iOS (Expo React Native)<br/>Native Hono streamSSE · Multi-Account Isolation · AES-256-GCM BYOK"]
 
-  subgraph Core["Capyo Server (Node 24 · Hono · 共享 Loop 内核)"]
-    L1["Layer 1 · 主对话 Loop (秒~分钟)<br/>96K 原子压缩 · Prefix KV-Cache 静态前缀 · 死循环熔断"]
-    L2["Layer 2 · 子智能体 Loop (分钟~小时)<br/>spawn + fork 快照 · 7 角色运行时权限硬拦截 · 深度 <= 2 · 证据门禁"]
-    L3["Layer 3 · 生活 Loop (小时~天)<br/>TaskWorker 持久化租约 · 0-Token 定时提醒 · 主动巡检分诊"]
-    FanIn["主脑只读复核 (reviewHandoff) + 流式 Fan-In<br/>对照当前状态与证据 · 过期/矛盾拦截 · 宕机兜底静态卡"]
-    Gov["权限治理 & 外部连接<br/>4 级策略 · resourceGuard (409) · 审批门禁 · IMAP/SMTP · 飞书/企微/钉钉"]
+  subgraph Core["Capyo Server (Node 24 · Hono · Shared Loop Kernel)"]
+    L1["Layer 1 · Chat Loop (sec–min)<br/>96K atomic compaction · Prefix KV-Cache · Doom-loop circuit breaker"]
+    L2["Layer 2 · Subagent Loop (min–hr)<br/>spawn + forkSnapshot · 7 role runtime tool guards · depth <= 2 · Completion gate"]
+    L3["Layer 3 · Life Loop (hr–day)<br/>Durable TaskWorker leases · 0-Token schedules · Proactive triage"]
+    FanIn["Read-Only Main-Brain Review (reviewHandoff) + Streaming Fan-In<br/>Verifies evidence & freshness · Deterministic HandoffCard fallback"]
+    Gov["Governance & Connectors<br/>4-tier policy · resourceGuard (409) · T3 approvals · IMAP/SMTP · Webhooks"]
   end
 
-  Store[("Neon PostgreSQL (pgvector) / PGlite<br/>+ Upstash Redis (分布式锁 / Lua 限流)")]
-  LLM["全球模型 API<br/>OpenAI · Claude · Gemini · OpenRouter · DeepSeek · 通义 · 豆包 · 自定义 HTTPS"]
+  Store[("Neon PostgreSQL (pgvector) / PGlite<br/>+ Upstash Redis (Locks / Lua Rate Limit)")]
+  LLM["13+ Model Providers<br/>OpenAI · Claude · Gemini · OpenRouter · DeepSeek · Qwen · Doubao · Custom HTTPS"]
 
   User <--> L1
   L1 -->|"delegate_task / control_task / reply_task"| L2
-  L2 -->|"finish_task 证据门禁"| FanIn
-  L3 -->|"定时唤醒 / 主动分诊"| FanIn
+  L2 -->|"finish_task evidence gate"| FanIn
+  L3 -->|"cron wakeup / proactive triage"| FanIn
   FanIn --> L1
   L1 & L2 & L3 <--> Gov
   L1 & L2 & L3 <--> Store
@@ -151,44 +117,44 @@ flowchart TB
 
 <br />
 
-## 工程细节与实测数据（面向开发者与面试官）
+## Engineering Benchmarks & Verification
 
 <details>
-<summary><b>📊 实测指标汇总与 /eval-dashboard 看板预览</b></summary>
+<summary><b>Measured Metrics & Live /eval-dashboard Preview</b></summary>
 
 <br />
 
 <div align="center">
 <img src="./docs/assets/eval-live-table.png" alt="Capyo Eval Dashboard · Live streaming & LLM-as-a-Judge table" width="100%" />
-<sub>实网 <code>deepseek-chat</code> 5 轮流式评测（日程改期 / 实体例外 / 全局回退 / 冲突识别 / 权限拦截）· 5/5 PASS · Judge 5.0/5</sub>
+<sub>Live <code>deepseek-chat</code> 5-turn streaming benchmark (reschedule / entity exception / global fallback / conflict detection / T3 approval guard) · 5/5 PASS · Judge 5.0/5</sub>
 </div>
 
 <br />
 
-| 维度 | 核心指标 | 实测结果 | 备注 |
+| Area | Metric | Measured Result | Notes |
 | :--- | :--- | :--- | :--- |
-| **端到端基线** | 个人管家核心能力基线 | **10 / 10 (0 gaps)** | 上游基线 5/10 提升至全过 |
-| **记忆与压缩** | 留出集准确率 / 50 条记忆库 Token | **8 / 8 · -87.6%** | 过期记忆泄露 **0** |
-| **长程上下文** | 24 轮压缩 / 工具边界协议 Fuzz | **16,801 → 966 (-94.3%)** | **500 / 500** 随机边界零违规 |
-| **KV-Cache** | 实网 DeepSeek 冷启动命中率 | **0% → 77.6% / 75.2%** | 静态前缀 + 动态 `<turn_context>` |
-| **主动触达** | 关键事件召回 / 无效打扰降噪 | **100% (5/5) · -64.3%** | 飞书 HMAC 验签 **5/5** · SSRF **4/4** |
-| **推理性能** | TTFT P50 / TPOT P50 / TPS | **267 ms / 6.2 ms/tok / 172.1 tok/s** | 15 次实网流式样本 |
-| **稳定性与安全** | Pass^3 / Judge 忠实度 / 红队拦截 | **100% · 5.0/5 · 8/8** | 6 项真模型 FC + 2 项实网红队 |
-| **轻量化瘦身** | Web 打包体积 | **5.32 MB → 3.39 MB (-36.3%)** | 移除 6 个云端框架依赖 |
+| **End-to-End Baseline** | Personal butler core benchmark | **10 / 10 (0 gaps)** | Upgraded from upstream 5/10 |
+| **Memory & Compaction** | Holdout recall / 50-memory token cost | **8 / 8 · -87.6%** | **0** stale memory leaks |
+| **Long Context** | 24-turn compaction / tool-boundary fuzz | **16,801 → 966 (-94.3%)** | **500 / 500** fuzz boundaries clean |
+| **Prefix KV-Cache** | Live DeepSeek cold-start hit rate | **0% → 77.6% / 75.2%** | Static prefix + dynamic `<turn_context>` |
+| **Proactive Triage** | Event recall / noise suppression | **100% (5/5) · -64.3%** | HMAC signing **5/5** · SSRF guard **4/4** |
+| **Streaming Latency** | TTFT P50 / TPOT P50 / TPS | **267 ms / 6.2 ms/tok / 172.1 tok/s** | 15 live streaming samples |
+| **Safety & Stability** | Pass^3 / Judge faithfulness / Red-team | **100% · 5.0/5 · 8/8** | 6 live FC + 2 live red-team probes |
+| **Client Footprint** | Web production JS bundle | **5.32 MB → 3.39 MB (-36.3%)** | Removed 6 cloud runtime dependencies |
 
-完整脱敏快照见 [docs/evals/](./docs/evals/)。
+Sanitized benchmark snapshots live in [docs/evals/](./docs/evals/).
 
 </details>
 
 <details>
-<summary><b>🧪 测试与评测复现命令</b></summary>
+<summary><b>Reproduce Tests & Offline Evals</b></summary>
 
 <br />
 
 ```bash
 pnpm typecheck && pnpm lint
 
-# 核心三层 Loop、多租户 BYOK、压缩、KV-Cache 与 API 回归
+# Core 3-layer loop, multi-tenant BYOK, compaction, KV-Cache & API regression
 node --import tsx --import ./tests/setup.ts --test \
   tests/three-layer-loop.test.ts \
   tests/byok-and-admin.test.ts \
@@ -199,7 +165,7 @@ node --import tsx --import ./tests/setup.ts --test \
   tests/agent-api.test.ts \
   tests/workflows.test.ts
 
-# 离线专项评测
+# Offline eval suites
 node --import tsx --import ./tests/setup.ts tests/evals/personal-assistant-baseline.ts
 node --import tsx --import ./tests/setup.ts tests/evals/compaction-eval.ts
 node --import tsx --import ./tests/setup.ts tests/evals/temporal-kvcache-eval.ts
@@ -210,16 +176,16 @@ node --import tsx --import ./tests/setup.ts tests/evals/proactive-e2e-eval.ts
 </details>
 
 <details>
-<summary><b>🐛 关键工程踩坑与设计取舍</b></summary>
+<summary><b>Key Engineering Trade-offs</b></summary>
 
 <br />
 
-1. **移除外部云流式依赖**：替换原 `@copilotkit/runtime` 批处理回传为 Hono 原生 `streamSSE`，首字降至 ~400ms，Web 包体下降 **36.3%**。
-2. **工具调用对原子切分**：修复长上下文压缩硬切导致 `tool_calls` 与 `tool` 消息错位报 400 的问题，建立 `alignCutToToolBoundary` + 500 组确定性 Fuzz 回归。
-3. **同轨 KV-Cache 友好的子智能体分叉**：`fork` 复制活跃上下文快照但不复制权限；`coordinator → leaf` 保持 `tools` 与 `system` 前缀字节一致，越权调用由 `wrapToolsWithGuard` 在执行前硬拦截。
-4. **流式 Fan-In + 主脑复核**：并行子任务逐个回传先汇报进展、全齐后自动汇总结论；纯提醒闹钟跳过复核保持 0 Token，复核宕机时自动退回确定性静态回执卡。
+1. **Direct Hono `streamSSE` over cloud chat SDKs**: Eliminated batched proxy hops, dropping first-token latency to ~400 ms and cutting web bundle size by **36.3%**.
+2. **Atomic tool-pair compaction**: Solved 400 API errors caused by slicing between `tool_calls` and `tool` messages via `alignCutToToolBoundary`, verified across 500 deterministic fuzz cuts.
+3. **KV-Cache-preserving subagent forks**: `spawn` forks the active compacted snapshot without inheriting privileges; `coordinator → leaf` preserves identical `tools` + `system` prefixes while `wrapToolsWithGuard` blocks unauthorized tool calls at execution time.
+4. **Streaming fan-in with main-brain verification**: Parallel subagents hand off progress as each finishes; pure reminders bypass the LLM for 0-token delivery, and review outages degrade cleanly to a deterministic `HandoffCard`.
 
-更多开发复盘与变更边界见 [CHANGES_FROM_UPSTREAM.zh-CN.md](./docs/CHANGES_FROM_UPSTREAM.zh-CN.md) 与 [技术复盘手册](./docs/INTERVIEW_PREP_LOG.zh-CN.md)。
+Further notes: [CHANGES_FROM_UPSTREAM.zh-CN.md](./docs/CHANGES_FROM_UPSTREAM.zh-CN.md) · [INTERVIEW_PREP_LOG.zh-CN.md](./docs/INTERVIEW_PREP_LOG.zh-CN.md).
 
 </details>
 
@@ -227,6 +193,6 @@ node --import tsx --import ./tests/setup.ts tests/evals/proactive-e2e-eval.ts
 
 <div align="center">
 
-<sub>MIT License · Capyo 基于开源项目 <a href="https://github.com/CopilotKit/openfuse">CopilotKit/openfuse</a>（<a href="./LICENSE">LICENSE</a>）二次开发 · Live at <a href="https://capyo.dev">capyo.dev</a></sub>
+<sub>MIT License · Built on <a href="https://github.com/CopilotKit/openfuse">CopilotKit/openfuse</a> (<a href="./LICENSE">LICENSE</a>) · Live at <a href="https://capyo.dev">capyo.dev</a></sub>
 
 </div>
