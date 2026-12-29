@@ -140,7 +140,16 @@ export function AuthScreen({
           keyboardShouldPersistTaps="handled"
         >
           <View style={{ width: "100%", maxWidth: 420, gap: 18, alignItems: "center" }}>
-            <Mascot size={68} />
+            <Mascot
+              size={78}
+              state={
+                error || serverStatus === "offline"
+                  ? "error"
+                  : serverStatus === "checking" || busy
+                    ? "thinking"
+                    : "working"
+              }
+            />
             <Text
               style={{
                 fontSize: 30,

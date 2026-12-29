@@ -37,6 +37,7 @@ import {
   type Message,
   type ToolMessage,
   useAgentContext,
+  useChatActivity,
   useLocalChatStream,
   useRenderTool,
   useRenderToolCall,
@@ -378,6 +379,11 @@ export function ChatScreen({
   const [picking, setPicking] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [listening, setListening] = useState(false);
+  const { setVoiceListening } = useChatActivity();
+  useEffect(() => {
+    setVoiceListening(listening);
+    return () => setVoiceListening(false);
+  }, [listening, setVoiceListening]);
   const [hoveredMsgId, setHoveredMsgId] = useState<string | null>(null);
   const [moreMsgId, setMoreMsgId] = useState<string | null>(null);
   const recognitionRef = useRef<{ stop: () => void } | null>(null);

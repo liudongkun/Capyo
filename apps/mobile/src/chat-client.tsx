@@ -18,8 +18,28 @@ import {
   type ToolMessage,
 } from "../../../packages/domain/src/chat";
 import { ConversationTurnError, threadLocked } from "./conversation-run";
+import type { ChatActivityPhase } from "./ui";
 
 export type { Message, ToolMessage };
+
+function classifyToolPhase(toolName: string): ChatActivityPhase {
+  if (/search|browse|read_|fetch|discover|lookup|find|mail|wiki|feed/i.test(toolName)) {
+    return "searching";
+  }
+  if (/space|create_|write_|compose|draft/i.test(toolName)) {
+    return "creating";
+  }
+  return "working";
+}
+
+function resolveAggregatePhase(runs: Map<string, ChatActivityPhase>): ChatActivityPhase {
+  const phases = Array.from(runs.values());
+  if (phases.includes("searching")) return "searching";
+  if (phases.includes("working")) return "working";
+  if (phases.includes("creating")) return "creating";
+  if (phases.includes("thinking")) return "thinking";
+  return "idle";
+}
 
 export type ToolRenderStatus = "inProgress" | "executing" | "complete";
 
@@ -37,7 +57,13 @@ interface ChatClientContextValue {
   apiUrl: string;
   token: string;
   isStreaming: boolean;
-  setRunStreaming: (id: string, active: boolean) => void;
+  chatPhase: ChatActivityPhase;
+  isVoiceListening: boolean;
+  hasRecentError: boolean;
+  isDeepIdle: boolean;
+  setRunPhase: (id: string, phase: ChatActivityPhase | null) => void;
+  setVoiceListening: (active: boolean) => void;
+  reportChatError: () => void;
   registerTool: (name: string, render: ToolRendererFn) => () => void;
   getTool: (name: string) => ToolRendererFn | undefined;
   setContextEntry: (id: string, entry: AgentContextEntry | null) => void;
@@ -61,15 +87,85 @@ export function ChatClientProvider({
 }) {
   const toolsRef = useRef(new Map<string, ToolRendererFn>());
   const contextRef = useRef(new Map<string, AgentContextEntry>());
-  const activeRunsRef = useRef(new Set<string>());
+  const activeRunsRef = useRef(new Map<string, ChatActivityPhase>());
+  const voiceListeningRef = useRef(false);
+  const lastActivityRef = useRef(Date.now());
+  const errorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [isStreaming, setIsStreaming] = useState(false);
+  const [chatPhase, setChatPhase] = useState<ChatActivityPhase>("idle");
+  const [isVoiceListening, setVoiceListeningState] = useState(false);
+  const [hasRecentError, setHasRecentError] = useState(false);
+  const [isDeepIdle, setIsDeepIdle] = useState(false);
   const [, bumpTools] = useState(0);
 
-  const setRunStreaming = useCallback((id: string, active: boolean) => {
-    if (active) activeRunsRef.current.add(id);
-    else activeRunsRef.current.delete(id);
-    setIsStreaming(activeRunsRef.current.size > 0);
+  const touchActivity = useCallback(() => {
+    lastActivityRef.current = Date.now();
+    setIsDeepIdle(false);
   }, []);
+
+  const setRunPhase = useCallback(
+    (id: string, phase: ChatActivityPhase | null) => {
+      touchActivity();
+      if (phase === null) {
+        activeRunsRef.current.delete(id);
+      } else {
+        if (errorTimerRef.current) {
+          clearTimeout(errorTimerRef.current);
+          errorTimerRef.current = null;
+        }
+        setHasRecentError(false);
+        activeRunsRef.current.set(id, phase);
+      }
+      setIsStreaming(activeRunsRef.current.size > 0);
+      setChatPhase(resolveAggregatePhase(activeRunsRef.current));
+    },
+    [touchActivity],
+  );
+
+  const setVoiceListening = useCallback(
+    (active: boolean) => {
+      touchActivity();
+      voiceListeningRef.current = active;
+      setVoiceListeningState(active);
+    },
+    [touchActivity],
+  );
+
+  const reportChatError = useCallback(() => {
+    touchActivity();
+    setHasRecentError(true);
+    if (errorTimerRef.current) clearTimeout(errorTimerRef.current);
+    errorTimerRef.current = setTimeout(() => {
+      setHasRecentError(false);
+      errorTimerRef.current = null;
+    }, 20_000);
+  }, [touchActivity]);
+
+  useEffect(() => {
+    const checkIdle = () => {
+      if (activeRunsRef.current.size === 0 && !voiceListeningRef.current) {
+        if (Date.now() - lastActivityRef.current >= 15 * 60_000) {
+          setIsDeepIdle(true);
+        }
+      }
+    };
+    const interval = setInterval(checkIdle, 60_000);
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("pointerdown", touchActivity, { passive: true });
+      window.addEventListener("keydown", touchActivity, { passive: true });
+    }
+    return () => {
+      clearInterval(interval);
+      if (errorTimerRef.current) {
+        clearTimeout(errorTimerRef.current);
+        errorTimerRef.current = null;
+      }
+      if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+        window.removeEventListener("pointerdown", touchActivity);
+        window.removeEventListener("keydown", touchActivity);
+      }
+    };
+  }, [touchActivity]);
 
   const registerTool = useCallback((name: string, render: ToolRendererFn) => {
     toolsRef.current.set(name, render);
@@ -95,7 +191,13 @@ export function ChatClientProvider({
       apiUrl,
       token,
       isStreaming,
-      setRunStreaming,
+      chatPhase,
+      isVoiceListening,
+      hasRecentError,
+      isDeepIdle,
+      setRunPhase,
+      setVoiceListening,
+      reportChatError,
       registerTool,
       getTool,
       setContextEntry,
@@ -105,7 +207,13 @@ export function ChatClientProvider({
       apiUrl,
       token,
       isStreaming,
-      setRunStreaming,
+      chatPhase,
+      isVoiceListening,
+      hasRecentError,
+      isDeepIdle,
+      setRunPhase,
+      setVoiceListening,
+      reportChatError,
       registerTool,
       getTool,
       setContextEntry,
@@ -126,6 +234,19 @@ function useChatClient(): ChatClientContextValue {
 export function useIsChatStreaming(): boolean {
   const ctx = useContext(ChatClientContext);
   return ctx?.isStreaming ?? false;
+}
+
+/** Live chat activity snapshot (phase, voice mic, recent error, deep idle) for 10-state Mascot. */
+export function useChatActivity() {
+  const ctx = useContext(ChatClientContext);
+  return {
+    isStreaming: ctx?.isStreaming ?? false,
+    chatPhase: ctx?.chatPhase ?? ("idle" as ChatActivityPhase),
+    isVoiceListening: ctx?.isVoiceListening ?? false,
+    hasRecentError: ctx?.hasRecentError ?? false,
+    isDeepIdle: ctx?.isDeepIdle ?? false,
+    setVoiceListening: ctx?.setVoiceListening ?? (() => undefined),
+  };
 }
 
 /** Register an application context entry forwarded to the server on each turn. */
@@ -300,7 +421,7 @@ function applyStreamEvent(prev: Message[], ev: BaseEvent): Message[] {
  * Streams token-by-token straight from `/api/chat/stream` with abort & 409 thread-lock handling.
  */
 export function useLocalChatStream(threadId: string) {
-  const { apiUrl, token, getContextEntries, setRunStreaming } = useChatClient();
+  const { apiUrl, token, getContextEntries, setRunPhase, reportChatError } = useChatClient();
   const [messages, setMessagesState] = useState<Message[]>([]);
   const [isRunning, setIsRunning] = useState(false);
   const messagesRef = useRef<Message[]>([]);
@@ -311,11 +432,11 @@ export function useLocalChatStream(threadId: string) {
   useEffect(() => {
     return () => {
       if (activeRunIdRef.current) {
-        setRunStreaming(activeRunIdRef.current, false);
+        setRunPhase(activeRunIdRef.current, null);
         activeRunIdRef.current = null;
       }
     };
-  }, [setRunStreaming]);
+  }, [setRunPhase]);
 
   const setMessages = useCallback((next: Message[] | ((prev: Message[]) => Message[])) => {
     const updated = typeof next === "function" ? next(messagesRef.current) : next;
@@ -349,7 +470,7 @@ export function useLocalChatStream(threadId: string) {
     runningRef.current = true;
     activeRunIdRef.current = runId;
     setIsRunning(true);
-    setRunStreaming(runId, true);
+    setRunPhase(runId, "thinking");
     const controller = new AbortController();
     abortRef.current = controller;
     let streamError: Error | null = null;
@@ -412,6 +533,17 @@ export function useLocalChatStream(threadId: string) {
               );
               continue;
             }
+            if (ev.type === EventType.TOOL_CALL_START && typeof ev.toolCallName === "string") {
+              setRunPhase(runId, classifyToolPhase(ev.toolCallName));
+            } else if (ev.type === EventType.TOOL_CALL_RESULT) {
+              setRunPhase(runId, "thinking");
+            } else if (
+              ev.type === EventType.TEXT_MESSAGE_CONTENT &&
+              typeof ev.delta === "string" &&
+              ev.delta.length > 0
+            ) {
+              setRunPhase(runId, "creating");
+            }
             setMessages((prev) => applyStreamEvent(prev, ev));
           } catch {
             // Ignore malformed keepalives.
@@ -441,15 +573,16 @@ export function useLocalChatStream(threadId: string) {
       return messagesRef.current;
     } catch (error) {
       if (controller.signal.aborted) return messagesRef.current;
+      reportChatError();
       throw error;
     } finally {
       abortRef.current = null;
       runningRef.current = false;
       activeRunIdRef.current = null;
       setIsRunning(false);
-      setRunStreaming(runId, false);
+      setRunPhase(runId, null);
     }
-  }, [apiUrl, token, threadId, getContextEntries, setMessages, setRunStreaming]);
+  }, [apiUrl, token, threadId, getContextEntries, setMessages, setRunPhase, reportChatError]);
 
   return {
     messages,

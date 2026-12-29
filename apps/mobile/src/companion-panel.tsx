@@ -22,10 +22,19 @@ import {
   type ViewStyle,
 } from "react-native";
 import { useAgentWorkspace } from "./agent-workspace";
-import { useIsChatStreaming } from "./chat-client";
+import { useChatActivity } from "./chat-client";
 import { getLocale, t, useLanguage } from "./i18n";
 import { useTheme } from "./theme";
-import { Button, Card, colors, deriveMascotState, ErrorNotice, Mascot, s } from "./ui";
+import {
+  Button,
+  Card,
+  colors,
+  deriveMascotState,
+  ErrorNotice,
+  Mascot,
+  mascotStatusMeta,
+  s,
+} from "./ui";
 import { useWorkspace } from "./workspace";
 
 type InspectorTab = "activity" | "approvals" | "identity" | "mail";
@@ -226,7 +235,7 @@ export function CompanionPanel({
   useLanguage();
   const theme = useTheme();
   const { api, workspace, navigate, open, notify } = useWorkspace();
-  const { data } = useAgentWorkspace();
+  const { data, error: agentError } = useAgentWorkspace();
   const [tab, setTab] = useState<InspectorTab>("identity");
   const [persona, setPersona] = useState<PersonaSnapshot | null>(null);
   const [collapsedDays, setCollapsedDays] = useState<Record<string, boolean>>({});
@@ -248,23 +257,22 @@ export function CompanionPanel({
   const agentName = data?.identity.name || "Capyo";
   const pendingActions = workspace.actions.filter((a) => a.status === "awaiting_review");
   const recentActions = workspace.actions.filter((a) => a.status !== "awaiting_review").slice(0, 8);
-  const isChatStreaming = useIsChatStreaming();
+  const chatActivity = useChatActivity();
   const mascotState = deriveMascotState({
-    isStreaming: isChatStreaming,
+    isStreaming: chatActivity.isStreaming,
+    chatPhase: chatActivity.chatPhase,
+    isVoiceListening: chatActivity.isVoiceListening,
+    hasError: Boolean(agentError || chatActivity.hasRecentError),
+    isOffline: Boolean(agentError && !data),
+    isDeepIdle: chatActivity.isDeepIdle,
     tasks: data?.tasks,
     pendingApprovals: pendingActions.length,
   });
-  const mascotStatusMeta =
-    mascotState === "creating"
-      ? { dot: "#8B5CF6", label: t("Thinking & creating…") }
-      : mascotState === "working"
-        ? { dot: "#3B82F6", label: t("Working in background…") }
-        : mascotState === "resting"
-          ? { dot: "#10B981", label: t("All caught up · resting") }
-          : {
-              dot: workspace.mode === "live" ? "#22C55E" : "#3B82F6",
-              label: workspace.mode === "live" ? t("Connected") : t("Sample mode"),
-            };
+  const statusDisplay = mascotStatusMeta(mascotState, workspace.mode);
+  const statusMeta = {
+    dot: statusDisplay.dot,
+    label: t(statusDisplay.label),
+  };
 
   const loadPersona = useCallback(async () => {
     try {
@@ -388,10 +396,10 @@ export function CompanionPanel({
               width: 7,
               height: 7,
               borderRadius: 4,
-              backgroundColor: mascotStatusMeta.dot,
+              backgroundColor: statusMeta.dot,
             }}
           />
-          <Text style={{ fontSize: 12, color: theme.muted }}>{mascotStatusMeta.label}</Text>
+          <Text style={{ fontSize: 12, color: theme.muted }}>{statusMeta.label}</Text>
         </View>
       </View>
 

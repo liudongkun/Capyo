@@ -411,51 +411,143 @@ export function LinkRow({
     </Pressable>
   );
 }
-export type MascotState = "idle" | "working" | "creating" | "resting";
+export type MascotState =
+  | "idle"
+  | "listening"
+  | "thinking"
+  | "searching"
+  | "working"
+  | "creating"
+  | "celebrate"
+  | "error"
+  | "resting"
+  | "sleeping";
+
+export type ChatActivityPhase =
+  | "idle"
+  | "thinking"
+  | "searching"
+  | "working"
+  | "creating"
+  | "error";
 
 const MASCOT_SOURCES: Record<MascotState, ReturnType<typeof require>> = {
   idle: require("../assets/capybara.png"),
+  listening: require("../assets/capybara-listening.png"),
+  thinking: require("../assets/capybara-thinking.png"),
+  searching: require("../assets/capybara-searching.png"),
   working: require("../assets/capybara-working.png"),
   creating: require("../assets/capybara-creating.png"),
+  celebrate: require("../assets/capybara-celebrate.png"),
+  error: require("../assets/capybara-error.png"),
   resting: require("../assets/capybara-resting.png"),
+  sleeping: require("../assets/capybara-sleeping.png"),
 };
 
-/** Derive live mascot pose from chat streaming + server task status. */
+/** Derive live 10-state mascot pose from voice, chat phase, network, and background tasks. */
 export function deriveMascotState(input: {
   isStreaming?: boolean;
+  chatPhase?: ChatActivityPhase;
+  isVoiceListening?: boolean;
+  hasError?: boolean;
+  isOffline?: boolean;
+  isDeepIdle?: boolean;
   tasks?: ReadonlyArray<{
     status: string;
     kind?: string;
+    title?: string;
     input?: Record<string, unknown>;
     updatedAt?: string;
   }>;
   pendingApprovals?: number;
   now?: number;
 }): MascotState {
-  if (input.isStreaming) return "creating";
+  if (input.isVoiceListening) return "listening";
+  if (input.isOffline) return "sleeping";
+  if (input.chatPhase && input.chatPhase !== "idle" && input.chatPhase !== "error") {
+    return input.chatPhase;
+  }
+  if (input.isStreaming) return "thinking";
   const tasks = input.tasks ?? [];
-  const active = tasks.find((t) => t.status === "running" || t.status === "queued");
+  const active = tasks.find((task) => task.status === "running" || task.status === "queued");
   if (active) {
     const profile = typeof active.input?.profile === "string" ? active.input.profile : "";
-    if (active.kind === "plan" || profile === "space_builder") return "creating";
+    if (
+      active.kind === "discover" ||
+      profile === "researcher" ||
+      /search|research|lookup|find|browse|调研|搜索|检索/i.test(active.title ?? "")
+    ) {
+      return "searching";
+    }
+    if (active.kind === "plan") return "thinking";
+    if (profile === "space_builder") return "creating";
     return "working";
   }
+  const now = input.now ?? Date.now();
+  const recentFailure = tasks.some(
+    (task) =>
+      (task.status === "failed" || task.status === "outcome_unknown") &&
+      task.updatedAt &&
+      now - Date.parse(task.updatedAt) >= 0 &&
+      now - Date.parse(task.updatedAt) <= 5 * 60_000,
+  );
+  if (input.chatPhase === "error" || input.hasError || recentFailure) return "error";
+  const justSucceeded = tasks.some(
+    (task) =>
+      task.status === "succeeded" &&
+      task.updatedAt &&
+      now - Date.parse(task.updatedAt) >= 0 &&
+      now - Date.parse(task.updatedAt) <= 60_000,
+  );
+  if (justSucceeded) return "celebrate";
   if (
     (input.pendingApprovals ?? 0) > 0 ||
-    tasks.some((t) => t.status === "waiting_approval" || t.status === "waiting_input")
+    tasks.some((task) => task.status === "waiting_approval" || task.status === "waiting_input")
   ) {
     return "resting";
   }
-  const now = input.now ?? Date.now();
   const recentlyDone = tasks.some(
-    (t) =>
-      t.status === "succeeded" &&
-      t.updatedAt &&
-      now - Date.parse(t.updatedAt) >= 0 &&
-      now - Date.parse(t.updatedAt) <= 10 * 60_000,
+    (task) =>
+      task.status === "succeeded" &&
+      task.updatedAt &&
+      now - Date.parse(task.updatedAt) >= 0 &&
+      now - Date.parse(task.updatedAt) <= 10 * 60_000,
   );
   if (recentlyDone) return "resting";
+  if (input.isDeepIdle) return "sleeping";
   return "idle";
+}
+
+/** Status dot color & translatable copy key corresponding to each live MascotState. */
+export function mascotStatusMeta(
+  state: MascotState,
+  mode: "live" | "sample" = "live",
+): { dot: string; label: string } {
+  switch (state) {
+    case "listening":
+      return { dot: "#EC4899", label: "Listening…" };
+    case "thinking":
+      return { dot: "#6366F1", label: "Thinking…" };
+    case "searching":
+      return { dot: "#0EA5E9", label: "Searching…" };
+    case "creating":
+      return { dot: "#8B5CF6", label: "Thinking & creating…" };
+    case "working":
+      return { dot: "#3B82F6", label: "Working in background…" };
+    case "celebrate":
+      return { dot: "#F59E0B", label: "Just finished!" };
+    case "error":
+      return { dot: "#EF4444", label: "Something went wrong" };
+    case "resting":
+      return { dot: "#10B981", label: "All caught up · resting" };
+    case "sleeping":
+      return { dot: "#94A3B8", label: "Sleeping · idle" };
+    default:
+      return {
+        dot: mode === "live" ? "#22C55E" : "#3B82F6",
+        label: mode === "live" ? "Connected" : "Sample mode",
+      };
+  }
 }
 
 /** Original plush Capyo mascot shared across surfaces, reacting to live assistant state. */

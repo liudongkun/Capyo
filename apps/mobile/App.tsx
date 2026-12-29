@@ -42,7 +42,7 @@ import { API_URL, FuseApi, fetchMe, getApiUrl, setApiUrl } from "./src/api";
 import { AuthScreen } from "./src/auth-screen";
 import { readAuthPrefs, writeAuthPrefs } from "./src/auth-storage";
 import { ChatScreen, WorkspaceTools } from "./src/chat";
-import { ChatClientProvider, useIsChatStreaming } from "./src/chat-client";
+import { ChatClientProvider, useChatActivity } from "./src/chat-client";
 import { CompanionPanel, type PersonaEditKind, PersonaEditorModal } from "./src/companion-panel";
 import { ComputerEntry } from "./src/computer";
 import { ComputerDraftProvider } from "./src/computer-drafts";
@@ -58,7 +58,16 @@ import { SettingsModal, type SettingsTab } from "./src/settings-modal";
 import { SpacesScreen } from "./src/spaces";
 import { useTheme } from "./src/theme";
 import { ThreadsProvider, ThreadsSheet, useFuseThread } from "./src/threads";
-import { Button, colors, deriveMascotState, ErrorNotice, IconButton, Mascot, s } from "./src/ui";
+import {
+  Button,
+  colors,
+  deriveMascotState,
+  ErrorNotice,
+  IconButton,
+  Mascot,
+  mascotStatusMeta,
+  s,
+} from "./src/ui";
 import { type Detail, useWorkspace, WorkspaceContext } from "./src/workspace";
 
 function RailIconButton({
@@ -270,7 +279,7 @@ export default function App() {
             gap: 16,
           }}
         >
-          <Mascot size={64} />
+          <Mascot size={64} state="working" />
           <ActivityIndicator color={colors.blueDark} />
         </SafeAreaView>
       ) : token ? (
@@ -362,7 +371,7 @@ function WorkspaceApp({ token, onSignOut }: { token: string; onSignOut: () => vo
           gap: 18,
         }}
       >
-        <Mascot size={56} />
+        <Mascot size={56} state={error ? "error" : "working"} />
         {error ? (
           <>
             <ErrorNotice error={error} />
@@ -417,7 +426,7 @@ function WorkspaceShell({
   useLanguage();
   const theme = useTheme();
   const { workspace, api, section, navigate, open } = useWorkspace();
-  const { data } = useAgentWorkspace();
+  const { data, error: agentError } = useAgentWorkspace();
   const {
     selection,
     visited,
@@ -512,10 +521,15 @@ function WorkspaceShell({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [desktop, goDesktop, navigate]);
-  const isChatStreaming = useIsChatStreaming();
+  const chatActivity = useChatActivity();
   const pendingApprovals = workspace.actions.filter((a) => a.status === "awaiting_review").length;
   const mascotState = deriveMascotState({
-    isStreaming: isChatStreaming,
+    isStreaming: chatActivity.isStreaming,
+    chatPhase: chatActivity.chatPhase,
+    isVoiceListening: chatActivity.isVoiceListening,
+    hasError: Boolean(agentError || chatActivity.hasRecentError),
+    isOffline: Boolean(agentError && !data),
+    isDeepIdle: chatActivity.isDeepIdle,
     tasks: data?.tasks,
     pendingApprovals,
   });
@@ -525,19 +539,26 @@ function WorkspaceShell({
       (task) => task.status === "waiting_approval" || task.status === "waiting_input",
     ) || data?.tasks.find((task) => task.status === "running");
   const agentName = data?.identity.name || "Capyo";
-  const status = isChatStreaming
-    ? "Thinking & creating…"
-    : activeTask
-      ? activeTask.status === "waiting_approval"
-        ? `Ready to review · ${activeTask.title}`
-        : activeTask.status === "waiting_input"
-          ? `Needs your input · ${activeTask.title}`
-          : activeTask.plan.find((step) => step.status === "running")?.title || activeTask.title
-      : data?.tasks.some((task) => task.status === "queued")
-        ? "Picking up your next task…"
-        : mascotState === "resting"
-          ? "All caught up · resting"
-          : "Here when you need me";
+  const status =
+    mascotState === "listening" ||
+    mascotState === "thinking" ||
+    mascotState === "searching" ||
+    mascotState === "creating" ||
+    mascotState === "celebrate" ||
+    mascotState === "error" ||
+    mascotState === "sleeping"
+      ? mascotStatusMeta(mascotState, workspace.mode).label
+      : activeTask
+        ? activeTask.status === "waiting_approval"
+          ? `Ready to review · ${activeTask.title}`
+          : activeTask.status === "waiting_input"
+            ? `Needs your input · ${activeTask.title}`
+            : activeTask.plan.find((step) => step.status === "running")?.title || activeTask.title
+        : data?.tasks.some((task) => task.status === "queued")
+          ? "Picking up your next task…"
+          : mascotState === "resting"
+            ? "All caught up · resting"
+            : "Here when you need me";
   const title = titles[section] || titles.apps;
   const Screen =
     section === "spaces"
@@ -851,7 +872,7 @@ function WorkspaceShell({
                           <Text style={{ fontSize: 12, fontWeight: "600", color: theme.text }}>
                             {t(agentName)}
                           </Text>
-                          {(activeTask || isChatStreaming || mascotState === "resting") && (
+                          {(activeTask || mascotState !== "idle") && (
                             <Text
                               numberOfLines={1}
                               style={{ fontSize: 11, color: theme.muted, maxWidth: 190 }}

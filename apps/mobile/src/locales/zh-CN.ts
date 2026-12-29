@@ -1684,4 +1684,10 @@ export const zhCN: Record<string, string> = {
   "Thinking & creating…": "正在思考与创作…",
   "Working in background…": "正在后台处理任务…",
   "All caught up · resting": "处理完成 · 休息中",
+  "Listening…": "正在倾听语音…",
+  "Thinking…": "正在思考…",
+  "Searching…": "正在检索资料…",
+  "Just finished!": "刚刚完成！",
+  "Something went wrong": "遇到了一个小问题",
+  "Sleeping · idle": "休眠打盹中",
 };
