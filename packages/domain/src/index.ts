@@ -155,6 +155,9 @@ export interface ActionProposal {
   resourceGuard?: ActionResourceGuard;
   reconciliation?: ActionReconciliation;
   taskId?: string;
+  operationKey?: string;
+  idempotencyToken?: string;
+  executorLeaseUntil?: string;
   account?: string;
   connectionId?: string;
   id: string;
@@ -261,3 +264,62 @@ export {
   proactiveTriggerSchema,
   pushProactiveEventSchema,
 } from "./proactive.ts";
+export type {
+  BudgetAllocationRecord,
+  BudgetLedgerEntryRecord,
+  BudgetLimitSpec,
+  BudgetReserveRequest,
+  BudgetSettleInput,
+  BudgetSnapshot,
+  CancelIntent,
+  CancelIntentStatus,
+  CommitGuardContext,
+  GlobalReliabilityPolicy,
+  LogicalResourceBinding,
+  ObservedCancelEffect,
+  OperationExecutePlan,
+  OperationIntentRecord,
+  OperationIntentStatus,
+  OperationReconcileOutcome,
+  OperationReconcileResult,
+  ReliabilityBoundary,
+  ReliabilityControlState,
+  ReliabilityMode,
+  ResourceActorType,
+  ResourceLockGrant,
+  ResourceLockKey,
+  ResourceLockLease,
+  ResourceVersionRecord,
+  ReviseTaskSpecInput,
+  TaskReliabilitySnapshot,
+  TaskRunRecord,
+  TaskRunStatus,
+  TaskSpecDiff,
+  TaskSpecRevisionRecord,
+  TaskTreeNodeRecord,
+} from "./reliability.ts";
+export {
+  budgetLimitSpecSchema,
+  budgetReserveRequestSchema,
+  budgetSettleInputSchema,
+  budgetSnapshotSchema,
+  cancelIntentSchema,
+  cancelIntentStatusSchema,
+  globalReliabilityPolicySchema,
+  observedCancelEffectSchema,
+  operationIntentRecordSchema,
+  operationIntentStatusSchema,
+  operationReconcileOutcomeSchema,
+  operationReconcileResultSchema,
+  reliabilityBoundarySchema,
+  reliabilityControlStateSchema,
+  reliabilityModeSchema,
+  resourceActorTypeSchema,
+  resourceLockGrantSchema,
+  resourceLockKeySchema,
+  reviseTaskSpecInputSchema,
+  taskRunRecordSchema,
+  taskRunStatusSchema,
+  taskSpecDiffSchema,
+  taskSpecRevisionRecordSchema,
+} from "./reliability.ts";

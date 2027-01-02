@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
-import { createPool } from "../apps/server/src/db.ts";
+import { createPool, createPoolDatabase } from "../apps/server/src/db.ts";
+import { applySchemaMigrations } from "../apps/server/src/db-schema.ts";
 
 if (existsSync(".env")) process.loadEnvFile(".env");
 
@@ -17,16 +18,15 @@ async function migrate() {
 
   const t0 = Date.now();
   const pool = createPool(url);
+  const db = createPoolDatabase(pool);
   try {
-    await pool.query("SELECT 1");
-    await pool.query("CREATE EXTENSION IF NOT EXISTS vector;");
-    await pool.query(
-      "CREATE TABLE IF NOT EXISTS records(owner text NOT NULL,kind text NOT NULL,id text NOT NULL,data jsonb NOT NULL,updated_at timestamptz NOT NULL DEFAULT now(),PRIMARY KEY(owner,kind,id))",
-    );
-    const extRes = await pool.query<{ installed_version: string | null }>(
+    await db.query("SELECT 1");
+    await db.query("CREATE EXTENSION IF NOT EXISTS vector;");
+    const migrationResult = await applySchemaMigrations(db);
+    const extRes = await db.query<{ installed_version: string | null }>(
       "SELECT installed_version FROM pg_available_extensions WHERE name = 'vector'",
     );
-    const countRes = await pool.query<{ count: string }>(
+    const countRes = await db.query<{ count: string }>(
       "SELECT count(*)::text AS count FROM records",
     );
     console.log("MIGRATE: OK", {
@@ -34,9 +34,11 @@ async function migrate() {
       latencyMs: Date.now() - t0,
       pgvectorVersion: extRes.rows[0]?.installed_version ?? null,
       recordsCount: Number(countRes.rows[0]?.count ?? 0),
+      appliedMigrations: migrationResult.applied,
+      currentSchemaVersion: migrationResult.currentVersion,
     });
   } finally {
-    await pool.end();
+    await db.close();
   }
 }
 

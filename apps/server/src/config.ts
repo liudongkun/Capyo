@@ -73,6 +73,11 @@ export interface Config {
   e2bApiKey?: string;
   allowedOrigins: string[];
   trustProxy?: boolean;
+  reliabilityMode?: "off" | "opt_in" | "all";
+  reliabilityWritePause?: boolean;
+  resourceLockTtlMs?: number;
+  operationExecLeaseMs?: number;
+  budgetDefaultMaxRetries?: number;
 }
 
 export type ComputerProvider = "docker" | "e2b-desktop";
@@ -155,6 +160,9 @@ export function readConfig(): Config {
   const computerProvider = process.env.COMPUTER_PROVIDER?.trim() || "docker";
   if (computerProvider !== "docker" && computerProvider !== "e2b-desktop")
     throw new Error("COMPUTER_PROVIDER must be docker or e2b-desktop");
+  const reliabilityMode = process.env.RELIABILITY_MODE?.trim() || "opt_in";
+  if (reliabilityMode !== "off" && reliabilityMode !== "opt_in" && reliabilityMode !== "all")
+    throw new Error("RELIABILITY_MODE must be off, opt_in or all");
   const e2bApiKey = process.env.E2B_API_KEY?.trim();
   if (process.env.COMPUTER_ENABLED === "true" && computerProvider === "e2b-desktop") {
     if (!e2bApiKey)
@@ -225,6 +233,11 @@ export function readConfig(): Config {
     // Only trust X-Forwarded-For/X-Real-IP when the deployment is known to sit
     // behind a proxy that sets them; otherwise a direct caller can spoof them.
     trustProxy: process.env.TRUST_PROXY === "true",
+    reliabilityMode,
+    reliabilityWritePause: process.env.RELIABILITY_WRITE_PAUSE === "true",
+    resourceLockTtlMs: positiveIntEnv("RESOURCE_LOCK_TTL_MS", 30_000),
+    operationExecLeaseMs: positiveIntEnv("OPERATION_EXEC_LEASE_MS", 60_000),
+    budgetDefaultMaxRetries: nonNegativeIntEnv("BUDGET_DEFAULT_MAX_RETRIES", 3),
   };
   if (
     mode === "live" &&

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { AgentMemory } from "./memory.ts";
+import { type ReliabilityMode, reliabilityModeSchema } from "./reliability.ts";
 
 export type {
   AgentMemory,
@@ -27,8 +28,12 @@ export {
 export type TaskStatus =
   | "queued"
   | "running"
+  | "waiting_children"
   | "waiting_approval"
   | "waiting_input"
+  | "retry_wait"
+  | "uncertain"
+  | "cancelling"
   | "scheduled"
   | "paused"
   | "succeeded"
@@ -40,6 +45,9 @@ export interface Evidence {
   title: string;
   excerpt: string;
   url?: string;
+  stale?: boolean;
+  appliedRevision?: number;
+  runId?: string;
 }
 export interface TaskStep {
   id: string;
@@ -73,6 +81,14 @@ export interface AgentTask {
   resumeCount?: number;
   /** Number of abnormal retries (manual retry after failure, expired lease takeover, interrupted requeue). */
   retryCount?: number;
+  specRevision?: number;
+  leaseFence?: number;
+  rootTaskId?: string;
+  parentTaskId?: string;
+  cancelRequestedAt?: string | null;
+  failureCount?: number;
+  reworkCount?: number;
+  reliabilityMode?: ReliabilityMode;
   actionId?: string | null;
   result?: string;
   error?: string | null;
@@ -174,6 +190,7 @@ export const createTaskSchema = z.object({
   goalId: z.string().optional(),
   milestoneId: z.string().min(1).max(200).optional(),
   brief: taskBriefSchema.optional(),
+  reliabilityMode: reliabilityModeSchema.optional(),
   input: z.record(z.string(), z.unknown()).default({}),
 });
 export type CreateTaskInput = z.infer<typeof createTaskSchema>;
