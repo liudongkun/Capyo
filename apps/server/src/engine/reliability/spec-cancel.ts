@@ -176,21 +176,29 @@ function mapOperationRow(row: Record<string, unknown>): OperationIntentRecord {
 }
 
 function dedupeEffects(effects: readonly ObservedCancelEffect[]): ObservedCancelEffect[] {
-  const seen = new Set<string>();
-  const out: ObservedCancelEffect[] = [];
+  const byKey = new Map<string, ObservedCancelEffect>();
   for (const effect of effects) {
-    const key = [
-      effect.operationKey ?? "",
-      effect.resourceType ?? "",
-      effect.resourceId ?? "",
-      effect.externalId ?? "",
-      effect.summary,
-    ].join("|");
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(effect);
+    const key = effect.operationKey
+      ? `op:${effect.operationKey}`
+      : [
+          effect.resourceType ?? "",
+          effect.resourceId ?? "",
+          effect.externalId ?? "",
+          effect.summary,
+        ].join("|");
+    const prev = byKey.get(key);
+    if (!prev) {
+      byKey.set(key, effect);
+    } else {
+      byKey.set(key, {
+        ...prev,
+        ...effect,
+        externalId: effect.externalId ?? prev.externalId,
+        receipt: effect.receipt ?? prev.receipt,
+      });
+    }
   }
-  return out;
+  return Array.from(byKey.values());
 }
 
 function buildSpecSnapshot(task: AgentTask): Record<string, unknown> {

@@ -72,6 +72,12 @@ import {
   resolveReliabilityMode,
 } from "./reliability/control.ts";
 import { TaskCancelledError } from "./reliability/errors.ts";
+import { ResourceLockService } from "./reliability/locks.ts";
+import {
+  ActionOperationReconciler,
+  OperationLedgerService,
+  SpaceOperationReconciler,
+} from "./reliability/operations.ts";
 import { SpecCancelService } from "./reliability/spec-cancel.ts";
 import { tanstackAgent } from "./tanstack-agent.ts";
 import { LostLeaseError, type TaskContext, TaskWorker } from "./worker.ts";
@@ -97,6 +103,8 @@ export class AgentService {
   readonly userLlm: UserLlmService;
   readonly breaker: ReliabilityBreakerService;
   readonly specCancel: SpecCancelService;
+  readonly locks: ResourceLockService;
+  readonly operations: OperationLedgerService;
   private maintenance?: ReturnType<typeof setInterval>;
   private refreshing = false;
   constructor(
@@ -124,10 +132,21 @@ export class AgentService {
     this.threads = new ThreadService(db);
     this.breaker = new ReliabilityBreakerService(db, config);
     this.specCancel = new SpecCancelService(db);
+    this.locks = new ResourceLockService(db, this.specCancel, {
+      defaultTtlMs: config.resourceLockTtlMs,
+    });
+    this.operations = new OperationLedgerService(db, this.breaker, this.specCancel, {
+      execLeaseMs: config.operationExecLeaseMs,
+    });
+    this.operations.reconcilers.register(new SpaceOperationReconciler(db));
+    this.operations.reconcilers.register(
+      new ActionOperationReconciler(db, (owner, proposal) => workspace.reconcile(owner, proposal)),
+    );
     this.worker = new TaskWorker(db, (owner, task, context) => this.execute(owner, task, context), {
       pollMs: config.taskWorkerPollMs,
       idlePollMs: config.taskWorkerIdleMs,
       specCancel: this.specCancel,
+      operations: this.operations,
       settled: (owner, task) => this.publishOutcome(owner, task),
     });
   }
@@ -539,6 +558,12 @@ export class AgentService {
     return this.specCancel.getTaskReliabilitySnapshot(owner, id, this.breaker);
   }
 
+  async reconcileTaskOperations(owner: string, id: string) {
+    const result = await this.operations.reconcileTaskOperations(owner, id);
+    if (result.task.status === "queued") this.worker.wake();
+    return result;
+  }
+
   async control(owner: string, id: string, action: "pause" | "resume" | "cancel" | "retry") {
     const task = await this.getTask(owner, id);
     if (action === "cancel") {
@@ -547,6 +572,9 @@ export class AgentService {
         reason: "Stopped by you.",
       });
       return cancelled.task;
+    }
+    if (action === "retry") {
+      await this.operations.assertNoFrozenOperations(owner, id);
     }
     if (action === "resume" || action === "retry") {
       await this.specCancel.assertNotCancelled(owner, id);

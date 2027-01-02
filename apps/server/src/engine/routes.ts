@@ -50,6 +50,9 @@ export function agentRoutes(service: AgentService): Hono<{ Variables: { owner: s
     const body = reviseTaskSpecInputSchema.parse(await c.req.json());
     return c.json(await service.reviseTaskSpec(c.get("owner"), c.req.param("id"), body));
   });
+  app.post("/tasks/:id/reconcile", async (c) =>
+    c.json(await service.reconcileTaskOperations(c.get("owner"), c.req.param("id"))),
+  );
   app.get("/tasks/:id/reliability", async (c) =>
     c.json(await service.getTaskReliability(c.get("owner"), c.req.param("id"))),
   );

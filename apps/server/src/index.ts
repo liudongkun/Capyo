@@ -8,8 +8,10 @@ const db = await createStore({
   dataDir: `${config.dataDir}/postgres`,
   databaseUrl: config.databaseUrl,
 });
-await db.recoverInterruptedActions();
 const { app, agent } = await createApp(db, config);
+// Multi-process safe lease-based recovery: only lease-expired executing operations/actions
+// transition to uncertain/outcome_unknown, leaving active sibling workers untouched.
+await agent.operations.recoverExpiredExecutingOperations();
 if (config.taskWorkerEnabled) agent.start();
 const server = serve({ fetch: app.fetch, port: config.port, hostname: config.host }, () =>
   console.log(`OpenFuse ${config.mode} API ready at ${config.publicUrl}`),

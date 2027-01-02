@@ -80,6 +80,10 @@ export async function createApp(
       agent.proactive.onCalendarActionExecuted(owner, proposal).then(() => undefined),
     connected: async (owner) =>
       (await workspace.connected(owner)) || (await agent.localization.mailStatus(owner)).connected,
+    breaker: () => agent?.breaker,
+    operations: () => agent?.operations,
+    specCancel: () => agent?.specCancel,
+    execLeaseMs: config.operationExecLeaseMs,
     connection: async (owner) => {
       const googleConn = await workspace.connection(owner);
       if (googleConn) return googleConn;

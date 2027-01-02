@@ -73,8 +73,9 @@ export class ReliabilityBreakerService {
     private readonly now: () => number = () => Date.now(),
   ) {}
 
-  async getState(): Promise<ReliabilityControlState> {
-    const persisted = await this.db.get<ReliabilityControlState>(
+  async getState(tx?: Store): Promise<ReliabilityControlState> {
+    const store = tx ?? this.db;
+    const persisted = await store.get<ReliabilityControlState>(
       CONTROL_OWNER,
       CONTROL_KIND,
       CONTROL_ID,
@@ -110,13 +111,13 @@ export class ReliabilityBreakerService {
     return this.getState();
   }
 
-  async isWritePaused(): Promise<boolean> {
-    const state = await this.getState();
+  async isWritePaused(tx?: Store): Promise<boolean> {
+    const state = await this.getState(tx);
     return state.pauseNewWrites;
   }
 
-  async assertWritesAllowed(operationKind?: string): Promise<void> {
-    const state = await this.getState();
+  async assertWritesAllowed(operationKind?: string, tx?: Store): Promise<void> {
+    const state = await this.getState(tx);
     if (state.pauseNewWrites) {
       throw new WritePausedError(state.reason, operationKind);
     }

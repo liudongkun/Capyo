@@ -17,11 +17,24 @@ import {
   resolveReliabilityMode,
 } from "../apps/server/src/engine/reliability/control.ts";
 import {
+  FencingTokenRejectedError,
+  OperationFrozenError,
+  ResourceLockContendedError,
+  ResourceVersionConflictError,
   SpecRevisionConflictError,
   StaleRunError,
   TaskCancelledError,
   WritePausedError,
 } from "../apps/server/src/engine/reliability/errors.ts";
+import {
+  deriveLogicalSpaceKey,
+  ResourceLockService,
+} from "../apps/server/src/engine/reliability/locks.ts";
+import {
+  buildSpaceCreateOperationKey,
+  OperationLedgerService,
+} from "../apps/server/src/engine/reliability/operations.ts";
+import { SpecCancelService } from "../apps/server/src/engine/reliability/spec-cancel.ts";
 import { TaskWorker } from "../apps/server/src/engine/worker.ts";
 import type { AgentTask } from "../packages/domain/src/agent.ts";
 import type { TaskReliabilitySnapshot } from "../packages/domain/src/reliability.ts";
@@ -860,6 +873,661 @@ describe("Phase 1B: spec revision gates, stale run isolation, and cancel intent 
 
       const finalBeta = await server.agent.getTask(owner, childBeta.id);
       assert.equal(finalBeta.status, "cancelled");
+    } finally {
+      await server.agent.stop();
+      await db.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Phase 1C: cross-process locks, fencing tokens, resource versions, and operation reconciliation (R2 + R3)", () => {
+  test("R2: lost receipt after board creation freezes retries across new runIds, reconciles read-only once, and preserves observed_effects on cancel", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "openfuse-r2-"));
+    const db = await createStore();
+    const server = await createApp(db, makeTestConfig(dir));
+    const owner = "local-user";
+
+    try {
+      const task = await server.agent.createTask(owner, {
+        title: "Build Alpha board",
+        prompt: "Create research board for Company Alpha",
+        reliabilityMode: "strict",
+      });
+
+      // Claim a real run on the task so runId / leaseFence / appliedRevision are persisted.
+      const nowIso = new Date().toISOString();
+      const run1Id = "run-r2-1";
+      await db.compareAndSwap(
+        owner,
+        "tasks",
+        task.id,
+        { status: "queued" },
+        {
+          status: "running",
+          leaseId: run1Id,
+          leaseFence: 1,
+          leaseUntil: new Date(Date.now() + 60_000).toISOString(),
+          updatedAt: nowIso,
+        },
+      );
+
+      // Stub external board connector that creates 1 board and then drops the receipt.
+      let createCount = 0;
+      const remoteBoardsByToken = new Map<
+        string,
+        { id: string; title: string; revision: number }
+      >();
+
+      const logicalKey = deriveLogicalSpaceKey(task.id, "Alpha Board", "board:alpha-research");
+      const opKey = buildSpaceCreateOperationKey(task.id, task.id, logicalKey);
+
+      const began = await server.agent.operations.beginOperation({
+        owner,
+        operationKey: opKey,
+        taskId: task.id,
+        rootTaskId: task.id,
+        runId: run1Id,
+        leaseFence: 1,
+        appliedRevision: 1,
+        resourceType: "space_logical",
+        resourceId: logicalKey,
+        operationKind: "space.create",
+        payloadHash: "payload-alpha-v1",
+      });
+      assert.equal(began.status, "executing");
+
+      // Simulate remote write succeeding once, then losing receipt -> markUncertain.
+      createCount++;
+      remoteBoardsByToken.set(began.intent.idempotencyToken, {
+        id: "space-remote-42",
+        title: "Alpha Board",
+        revision: 1,
+      });
+      const uncertainOp = await server.agent.operations.markUncertain(
+        owner,
+        opKey,
+        "Socket closed before receipt arrived",
+      );
+      assert.equal(uncertainOp.status, "uncertain");
+      assert.equal((await server.agent.getTask(owner, task.id)).status, "uncertain");
+
+      // 1. User requests cancellation while operation is uncertain -> must stay uncertain & reconciling.
+      const cancelRes = await server.agent.cancelTask(owner, task.id, {
+        requestedBy: "user",
+        reason: "User cancelled while write outcome was unknown",
+      });
+      assert.equal(cancelRes.task.status, "uncertain");
+      assert.equal(cancelRes.cancelIntent.status, "reconciling");
+
+      // 2. Manual retry via control("retry") MUST be frozen with OperationFrozenError (409).
+      await assert.rejects(
+        () => server.agent.control(owner, task.id, "retry"),
+        (err: unknown) =>
+          err instanceof OperationFrozenError &&
+          err.status === 409 &&
+          err.operationKey === opKey &&
+          err.operationStatus === "uncertain",
+      );
+
+      // 3. Replaying the same logical operation from a brand-new runId MUST ALSO throw OperationFrozenError.
+      await assert.rejects(
+        () =>
+          server.agent.operations.beginOperation({
+            owner,
+            operationKey: opKey,
+            taskId: task.id,
+            rootTaskId: task.id,
+            runId: "run-r2-new-bypass-attempt",
+            leaseFence: 2,
+            appliedRevision: 1,
+            resourceType: "space_logical",
+            resourceId: logicalKey,
+            operationKind: "space.create",
+            payloadHash: "payload-alpha-v1",
+          }),
+        OperationFrozenError,
+      );
+      assert.equal(createCount, 1);
+
+      // 4. Register read-only reconciler querying stub connector by idempotencyToken.
+      let reconcileReads = 0;
+      server.agent.operations.reconcilers.register({
+        supportedKinds: ["space.create"],
+        async reconcile(_owner, intent) {
+          reconcileReads++;
+          const found = remoteBoardsByToken.get(intent.idempotencyToken);
+          if (found) {
+            return {
+              checkedAt: new Date().toISOString(),
+              outcome: "confirmed_applied",
+              externalId: found.id,
+              resourceId: found.id,
+              resourceVersion: found.revision,
+              detail: `Confirmed remote space ${found.id} already exists`,
+              evidenceComplete: true,
+            };
+          }
+          return {
+            checkedAt: new Date().toISOString(),
+            outcome: "confirmed_not_applied",
+            detail: "Remote space not found",
+            evidenceComplete: true,
+          };
+        },
+      });
+
+      // Trigger reconciliation through authenticated HTTP endpoint POST /api/agent/tasks/:id/reconcile.
+      const authHeaders = await createAuthHeaders(server.app);
+      const reconcileRes = await server.app.request(`/api/agent/tasks/${task.id}/reconcile`, {
+        method: "POST",
+        headers: authHeaders,
+      });
+      assert.equal(reconcileRes.status, 200);
+      assert.equal(reconcileReads, 1);
+      assert.equal(createCount, 1);
+
+      // Verify operation confirmed_applied with receipt & logical binding backfilled.
+      const finalOp = await server.agent.operations.getOperation(owner, opKey);
+      assert.equal(finalOp?.status, "confirmed_applied");
+      assert.equal(finalOp?.externalReceipt?.resourceId, "space-remote-42");
+      const binding = await server.agent.operations.getLogicalBinding(owner, "space", logicalKey);
+      assert.equal(binding?.concreteResourceId, "space-remote-42");
+
+      // Verify task converged to cancelled with observed_effects preserving the created board.
+      const finalTask = await server.agent.getTask(owner, task.id);
+      assert.equal(finalTask.status, "cancelled");
+      const finalIntent = await server.agent.specCancel.getCancelIntent(owner, task.id);
+      assert.equal(finalIntent?.status, "completed");
+      assert.equal(finalIntent?.observedEffects.length, 1);
+      assert.equal(finalIntent?.observedEffects[0].resourceId, "space-remote-42");
+      assert.equal(finalIntent?.observedEffects[0].receipt?.externalId, "space-remote-42");
+
+      // Subsequent beginOperation returns already_applied without re-creating.
+      const replay = await server.agent.operations.beginOperation({
+        owner,
+        operationKey: opKey,
+        taskId: task.id,
+        rootTaskId: task.id,
+        runId: "run-r2-after-confirm",
+        leaseFence: 3,
+        appliedRevision: 1,
+        resourceType: "space_logical",
+        resourceId: logicalKey,
+        operationKind: "space.create",
+        payloadHash: "payload-alpha-v1",
+      });
+      assert.equal(replay.status, "already_applied");
+      assert.equal(createCount, 1);
+
+      // Incomplete evidence must stay unknown and escalate to needs_manual_review after max attempts.
+      const unknownTask = await server.agent.createTask(owner, {
+        title: "Uncertain evidence task",
+        prompt: "Test incomplete evidence",
+        reliabilityMode: "strict",
+      });
+      await db.compareAndSwap(
+        owner,
+        "tasks",
+        unknownTask.id,
+        { status: "queued" },
+        {
+          status: "running",
+          leaseId: "run-unk-1",
+          leaseFence: 1,
+          leaseUntil: new Date(Date.now() + 60_000).toISOString(),
+        },
+      );
+      const unkOpKey = buildSpaceCreateOperationKey(
+        unknownTask.id,
+        unknownTask.id,
+        "board:unknown",
+      );
+      await server.agent.operations.beginOperation({
+        owner,
+        operationKey: unkOpKey,
+        taskId: unknownTask.id,
+        rootTaskId: unknownTask.id,
+        runId: "run-unk-1",
+        leaseFence: 1,
+        appliedRevision: 1,
+        resourceType: "space_logical",
+        resourceId: "board:unknown",
+        operationKind: "space.create",
+        payloadHash: "h-unk",
+      });
+      await server.agent.operations.markUncertain(owner, unkOpKey, "Timeout");
+      server.agent.operations.reconcilers.register({
+        supportedKinds: ["space.create"],
+        async reconcile() {
+          return {
+            checkedAt: new Date().toISOString(),
+            // Even if a reconciler claims not_applied, evidenceComplete=false forces still_unknown!
+            outcome: "confirmed_not_applied",
+            detail: "Paginated listing truncated",
+            evidenceComplete: false,
+          };
+        },
+      });
+      await server.agent.operations.reconcileOperation(owner, unkOpKey);
+      assert.equal(
+        (await server.agent.operations.getOperation(owner, unkOpKey))?.status,
+        "uncertain",
+      );
+      await server.agent.operations.reconcileOperation(owner, unkOpKey);
+      assert.equal(
+        (await server.agent.operations.getOperation(owner, unkOpKey))?.status,
+        "uncertain",
+      );
+      await server.agent.operations.reconcileOperation(owner, unkOpKey);
+      assert.equal(
+        (await server.agent.operations.getOperation(owner, unkOpKey))?.status,
+        "needs_manual_review",
+      );
+    } finally {
+      await server.agent.stop();
+      await db.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("R3: expired lock holder cannot commit or release newer lock, user edits trigger conflict without overwrite, and logical binding prevents duplicate boards", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "openfuse-r3-"));
+    const db = await createStore();
+    const server = await createApp(db, makeTestConfig(dir));
+    const owner = "local-user";
+
+    try {
+      let fakeNow = Date.parse("2027-01-02T10:00:00.000Z");
+      const specCancel = new SpecCancelService(db, { now: () => fakeNow });
+      const locks = new ResourceLockService(db, specCancel, {
+        now: () => fakeNow,
+        defaultTtlMs: 100,
+      });
+
+      // Create initial board (revision 1).
+      const board = await server.agent.spaces.create(
+        owner,
+        { title: "Research Board", description: "v1", html: "<html><body>v1</body></html>" },
+        "space-r3-main",
+      );
+      assert.equal(board.revision, 1);
+
+      // Prepare two running tasks representing Worker 1 and Worker 2.
+      const t1 = await server.agent.createTask(owner, {
+        title: "Worker 1 updater",
+        prompt: "Update board from W1",
+        reliabilityMode: "strict",
+      });
+      const t2 = await server.agent.createTask(owner, {
+        title: "Worker 2 updater",
+        prompt: "Update board from W2",
+        reliabilityMode: "strict",
+      });
+      const run1 = "run-w1";
+      const run2 = "run-w2";
+      const leaseUntil = new Date(fakeNow + 60_000).toISOString();
+      await db.compareAndSwap(
+        owner,
+        "tasks",
+        t1.id,
+        { status: "queued" },
+        { status: "running", leaseId: run1, leaseFence: 1, leaseUntil },
+      );
+      await db.compareAndSwap(
+        owner,
+        "tasks",
+        t2.id,
+        { status: "queued" },
+        { status: "running", leaseId: run2, leaseFence: 1, leaseUntil },
+      );
+
+      const spaceKey = { resourceType: "space" as const, resourceId: board.id };
+
+      // 1. W1 acquires lock (TTL = 100ms) -> fencingToken = T1.
+      const w1Grants = await locks.acquireMany(
+        owner,
+        [spaceKey],
+        { taskId: t1.id, runId: run1, leaseFence: 1 },
+        100,
+      );
+      assert.equal(w1Grants.length, 1);
+      const token1 = w1Grants[0].fencingToken;
+
+      // While W1 holds active lock, W2 acquisition fails with ResourceLockContendedError.
+      await assert.rejects(
+        () =>
+          locks.acquireMany(owner, [spaceKey], { taskId: t2.id, runId: run2, leaseFence: 1 }, 100),
+        ResourceLockContendedError,
+      );
+
+      // 2. Advance clock by 150ms -> W1 lock expires; W2 acquires lock with strictly larger fencingToken T2 > T1.
+      fakeNow += 150;
+      const w2Grants = await locks.acquireMany(
+        owner,
+        [spaceKey],
+        { taskId: t2.id, runId: run2, leaseFence: 1 },
+        500,
+      );
+      const token2 = w2Grants[0].fencingToken;
+      assert.ok(token2 > token1, `Expected token2 (${token2}) > token1 (${token1})`);
+
+      // 3. Meanwhile, USER modifies the space via SpacesService.update (version 1 -> 2, last_actor_type='user').
+      const userUpdated = await server.agent.spaces.update(owner, board.id, 1, {
+        title: "Research Board",
+        description: "User manual edit",
+        html: "<html><body>User custom section</body></html>",
+      });
+      assert.equal(userUpdated.revision, 2);
+      const rvAfterUser = await locks.getResourceVersion(owner, "space", board.id);
+      assert.equal(rvAfterUser?.version, 2);
+      assert.equal(rvAfterUser?.lastActorType, "user");
+
+      // 4. W1 wakes up and attempts to commit with expired fencingToken T1 -> MUST be rejected!
+      await assert.rejects(
+        () =>
+          server.agent.spaces.updateWithGuard(
+            locks,
+            {
+              owner,
+              taskId: t1.id,
+              runId: run1,
+              leaseFence: 1,
+              appliedRevision: 1,
+              locks: w1Grants,
+            },
+            board.id,
+            1,
+            {
+              title: "Research Board",
+              description: "W1 stale",
+              html: "<html><body>W1 stale</body></html>",
+            },
+            { releaseOnFinish: false },
+          ),
+        FencingTokenRejectedError,
+      );
+
+      // W1 attempts to release its old lock -> affects 0 rows and MUST NOT release W2's lock!
+      const w1Released = await locks.releaseMany(owner, w1Grants);
+      assert.equal(w1Released, 0);
+      const activeLock = await locks.getLock(owner, spaceKey);
+      assert.equal(activeLock?.holderRunId, run2);
+      assert.equal(activeLock?.fencingToken, token2);
+
+      // 5. W2 attempts commit with valid fencingToken T2 but stale baseline version=1 -> ResourceVersionConflictError(user)!
+      let conflictErr: ResourceVersionConflictError | null = null;
+      try {
+        await server.agent.spaces.updateWithGuard(
+          locks,
+          {
+            owner,
+            taskId: t2.id,
+            runId: run2,
+            leaseFence: 1,
+            appliedRevision: 1,
+            locks: w2Grants,
+          },
+          board.id,
+          1,
+          {
+            title: "Research Board",
+            description: "W2 overwrite",
+            html: "<html><body>W2 clobber</body></html>",
+          },
+        );
+      } catch (err) {
+        if (err instanceof ResourceVersionConflictError) conflictErr = err;
+        else throw err;
+      }
+      assert.ok(conflictErr, "Expected ResourceVersionConflictError");
+      assert.equal(conflictErr.lastActorType, "user");
+      assert.equal(conflictErr.expectedVersion, 1);
+      assert.equal(conflictErr.currentVersion, 2);
+      assert.equal(
+        (conflictErr.snapshot as { html?: string } | undefined)?.html,
+        "<html><body>User custom section</body></html>",
+      );
+
+      // User's edit is completely untouched and W2 released its lock before re-reading/thinking!
+      const persistedAfterConflict = await server.agent.spaces.get(owner, board.id);
+      assert.equal(persistedAfterConflict.revision, 2);
+      assert.equal(persistedAfterConflict.html, "<html><body>User custom section</body></html>");
+      assert.equal((await locks.listHeldLocksForRun(owner, run2)).length, 0);
+
+      // 6. W2 re-reads version 2 (unlocked), acquires fresh lock T3 > T2, and merges cleanly -> version 3.
+      const w2FreshGrants = await locks.acquireMany(
+        owner,
+        [spaceKey],
+        { taskId: t2.id, runId: run2, leaseFence: 1 },
+        500,
+      );
+      assert.ok(w2FreshGrants[0].fencingToken > token2);
+      const merged = await server.agent.spaces.updateWithGuard(
+        locks,
+        {
+          owner,
+          taskId: t2.id,
+          runId: run2,
+          leaseFence: 1,
+          appliedRevision: 1,
+          locks: w2FreshGrants,
+        },
+        board.id,
+        2,
+        {
+          title: "Research Board",
+          description: "Merged with user edit",
+          html: "<html><body>User custom section + W2 additions</body></html>",
+        },
+      );
+      assert.equal(merged.revision, 3);
+      assert.equal((await locks.listHeldLocksForRun(owner, run2)).length, 0);
+
+      // 7. Logical placeholder lock prevents duplicate board creation across concurrent workers.
+      const sharedLogicalKey = "board:r3-unique-company-board";
+      const logicalLockKey = {
+        resourceType: "space_logical" as const,
+        resourceId: sharedLogicalKey,
+      };
+      const g1 = await locks.acquireMany(
+        owner,
+        [logicalLockKey],
+        { taskId: t1.id, runId: run1, leaseFence: 1 },
+        500,
+      );
+      const firstCreate = await locks.withResourceLockCommit(
+        { owner, taskId: t1.id, runId: run1, leaseFence: 1, appliedRevision: 1, locks: g1 },
+        (tx, { fencingTokens }) =>
+          server.agent.spaces.createWithLogicalBinding(
+            tx,
+            owner,
+            sharedLogicalKey,
+            buildSpaceCreateOperationKey(t1.id, t1.id, sharedLogicalKey),
+            { title: "Unique Board", description: "first", html: "<html><body>1</body></html>" },
+            { fencingToken: Array.from(fencingTokens.values())[0] },
+          ),
+      );
+      assert.equal(firstCreate.created, true);
+
+      const g2 = await locks.acquireMany(
+        owner,
+        [logicalLockKey],
+        { taskId: t2.id, runId: run2, leaseFence: 1 },
+        500,
+      );
+      const secondCreate = await locks.withResourceLockCommit(
+        { owner, taskId: t2.id, runId: run2, leaseFence: 1, appliedRevision: 1, locks: g2 },
+        (tx, { fencingTokens }) =>
+          server.agent.spaces.createWithLogicalBinding(
+            tx,
+            owner,
+            sharedLogicalKey,
+            buildSpaceCreateOperationKey(t2.id, t2.id, sharedLogicalKey),
+            {
+              title: "Unique Board",
+              description: "duplicate",
+              html: "<html><body>2</body></html>",
+            },
+            { fencingToken: Array.from(fencingTokens.values())[0] },
+          ),
+      );
+      assert.equal(secondCreate.created, false);
+      assert.equal(secondCreate.space.id, firstCreate.space.id);
+
+      // Multi-lock acquisition sorts lexicographically (B, A) -> (A, B) without deadlocking.
+      const multiGrants = await locks.acquireMany(
+        owner,
+        [
+          { resourceType: "space", resourceId: "z-key" },
+          { resourceType: "space", resourceId: "a-key" },
+        ],
+        { taskId: t1.id, runId: run1, leaseFence: 1 },
+        500,
+      );
+      assert.deepEqual(
+        multiGrants.map((g) => g.key.resourceId),
+        ["a-key", "z-key"],
+      );
+      assert.equal(await locks.releaseMany(owner, multiGrants), 2);
+    } finally {
+      await server.agent.stop();
+      await db.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("write breaker blocks new writes while lease-expired recovery and read-only reconciliation continue converging", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "openfuse-breaker-reconcile-"));
+    const db = await createStore();
+    const server = await createApp(db, makeTestConfig(dir));
+    const owner = "local-user";
+
+    try {
+      let fakeNow = Date.parse("2027-01-02T12:00:00.000Z");
+      const breaker = new ReliabilityBreakerService(
+        db,
+        { reliabilityWritePause: false },
+        () => fakeNow,
+      );
+      const specCancel = new SpecCancelService(db, { now: () => fakeNow });
+      const operations = new OperationLedgerService(db, breaker, specCancel, {
+        now: () => fakeNow,
+        execLeaseMs: 1_000,
+      });
+
+      const taskExpired = await server.agent.createTask(owner, {
+        title: "Expired executing op",
+        prompt: "Create board before crash",
+        reliabilityMode: "strict",
+      });
+      const taskLive = await server.agent.createTask(owner, {
+        title: "Live sibling executing op",
+        prompt: "Create second board on sibling worker",
+        reliabilityMode: "strict",
+      });
+      const leaseUntil = new Date(fakeNow + 60_000).toISOString();
+      await db.compareAndSwap(
+        owner,
+        "tasks",
+        taskExpired.id,
+        { status: "queued" },
+        { status: "running", leaseId: "r-exp", leaseFence: 1, leaseUntil },
+      );
+      await db.compareAndSwap(
+        owner,
+        "tasks",
+        taskLive.id,
+        { status: "queued" },
+        { status: "running", leaseId: "r-live", leaseFence: 1, leaseUntil },
+      );
+
+      const expiredKey = buildSpaceCreateOperationKey(taskExpired.id, taskExpired.id, "board:exp");
+      const liveKey = buildSpaceCreateOperationKey(taskLive.id, taskLive.id, "board:live");
+
+      await operations.beginOperation({
+        owner,
+        operationKey: expiredKey,
+        taskId: taskExpired.id,
+        rootTaskId: taskExpired.id,
+        runId: "r-exp",
+        leaseFence: 1,
+        appliedRevision: 1,
+        resourceType: "space_logical",
+        resourceId: "board:exp",
+        operationKind: "space.create",
+        payloadHash: "h1",
+        execLeaseMs: 500,
+      });
+      await operations.beginOperation({
+        owner,
+        operationKey: liveKey,
+        taskId: taskLive.id,
+        rootTaskId: taskLive.id,
+        runId: "r-live",
+        leaseFence: 1,
+        appliedRevision: 1,
+        resourceType: "space_logical",
+        resourceId: "board:live",
+        operationKind: "space.create",
+        payloadHash: "h2",
+        execLeaseMs: 5_000,
+      });
+
+      // Enable write breaker (`pauseNewWrites = true`)!
+      await breaker.setWritePause(true, { reason: "Emergency freeze", updatedBy: "ops" });
+
+      // 1. New write operations are immediately blocked with WritePausedError (503).
+      await assert.rejects(
+        () =>
+          operations.beginOperation({
+            owner,
+            operationKey: buildSpaceCreateOperationKey(
+              taskLive.id,
+              taskLive.id,
+              "board:new-blocked",
+            ),
+            taskId: taskLive.id,
+            rootTaskId: taskLive.id,
+            runId: "r-live",
+            leaseFence: 1,
+            appliedRevision: 1,
+            resourceType: "space_logical",
+            resourceId: "board:new-blocked",
+            operationKind: "space.create",
+            payloadHash: "h3",
+          }),
+        (err: unknown) => err instanceof WritePausedError && err.status === 503,
+      );
+
+      // 2. Advance clock +1000ms: only expiredKey's lease expires; liveKey stays executing!
+      fakeNow += 1_000;
+      const recovered = await operations.recoverExpiredExecutingOperations(fakeNow);
+      assert.deepEqual(
+        recovered.map((op) => op.operationKey),
+        [expiredKey],
+      );
+      assert.equal((await operations.getOperation(owner, expiredKey))?.status, "uncertain");
+      assert.equal((await operations.getOperation(owner, liveKey))?.status, "executing");
+
+      // 3. Even while pauseNewWrites = true, read-only reconciliation converges expiredKey!
+      operations.reconcilers.register({
+        supportedKinds: ["space.create"],
+        async reconcile() {
+          return {
+            checkedAt: new Date(fakeNow).toISOString(),
+            outcome: "confirmed_applied",
+            resourceId: "space-recovered-77",
+            externalId: "space-recovered-77",
+            detail: "Confirmed already applied during freeze",
+            evidenceComplete: true,
+          };
+        },
+      });
+      const rec = await operations.reconcileOperation(owner, expiredKey);
+      assert.equal(rec.intent.status, "confirmed_applied");
+      assert.equal(rec.intent.resourceId, "space-recovered-77");
+      assert.equal((await server.agent.getTask(owner, taskExpired.id)).status, "queued");
     } finally {
       await server.agent.stop();
       await db.close();

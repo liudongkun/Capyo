@@ -7,6 +7,7 @@ import type {
 import type { Store } from "../db.ts";
 import { backgroundFailure } from "../log.ts";
 import { StaleRunError, TaskCancelledError } from "./reliability/errors.ts";
+import type { OperationLedgerService } from "./reliability/operations.ts";
 import { SpecCancelService } from "./reliability/spec-cancel.ts";
 
 export class LostLeaseError extends Error {
@@ -52,6 +53,7 @@ export class TaskWorker {
   // Tasks this worker has started and not yet settled, including ones still being claimed.
   private inFlight = new Set<string>();
   private readonly specCancel: SpecCancelService;
+  private readonly operations?: OperationLedgerService;
   lastTickAt?: string;
 
   constructor(
@@ -63,10 +65,13 @@ export class TaskWorker {
       pollMs?: number;
       idlePollMs?: number;
       specCancel?: SpecCancelService;
+      operations?: OperationLedgerService;
+      autoReconcileUncertain?: boolean;
       settled?: (owner: string, task: AgentTask) => Promise<void>;
     } = {},
   ) {
     this.specCancel = options.specCancel ?? new SpecCancelService(db, { now: options.now });
+    this.operations = options.operations;
   }
 
   private get pollMs() {
@@ -147,9 +152,17 @@ export class TaskWorker {
           id: "tasks",
           lastTickAt: this.lastTickAt,
         });
+
+      // Multi-process safe lease-expired operation recovery before scanning tasks.
+      if (this.operations) {
+        await this.operations
+          .recoverExpiredExecutingOperations(this.now())
+          .catch((error) => backgroundFailure("recover expired operations", error));
+      }
+
       const records = await this.db.scan<AgentTask>("tasks");
 
-      // Reconcile tasks in `cancelling` state without launching model runs.
+      // Reconcile tasks in `cancelling` / `uncertain` state without launching model runs.
       for (const { owner, value: t } of records) {
         if (this.inFlight.has(t.id)) continue;
         if (t.status === "cancelling") {
@@ -163,6 +176,27 @@ export class TaskWorker {
             await this.options
               .settled(owner, reconciled.task)
               .catch((error) => backgroundFailure("settled cancelled task", error));
+          }
+        } else if (
+          t.status === "uncertain" &&
+          this.operations &&
+          this.options.autoReconcileUncertain !== false
+        ) {
+          const beforeStatus = t.status;
+          const result = await this.operations
+            .reconcileTaskOperations(owner, t.id)
+            .catch((error) => {
+              backgroundFailure("reconcile uncertain task", error);
+              return null;
+            });
+          if (result && result.task.status !== beforeStatus) {
+            if (result.task.status === "cancelled" && this.options.settled) {
+              await this.options
+                .settled(owner, result.task)
+                .catch((error) => backgroundFailure("settled reconciled cancelled task", error));
+            } else if (result.task.status === "queued") {
+              this.wakeRequested = true;
+            }
           }
         }
       }

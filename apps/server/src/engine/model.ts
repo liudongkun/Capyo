@@ -194,14 +194,22 @@ export async function executeModelTask(
     };
   };
   const tools = [
-    ...spaceTools(service.spaces, owner, `task:${task.id}`, async () => {
-      if (outcome) throw new Error("The task is waiting or finished.");
-      try {
-        await ctx.assertFresh("tool_write");
-      } catch (error) {
-        captureAndRethrowBoundary(error);
-      }
-    }),
+    ...spaceTools(
+      service.spaces,
+      owner,
+      `task:${task.id}`,
+      async () => {
+        if (outcome) throw new Error("The task is waiting or finished.");
+        try {
+          await ctx.assertFresh("tool_write");
+        } catch (error) {
+          captureAndRethrowBoundary(error);
+        }
+      },
+      task.reliabilityMode === "strict"
+        ? { task, ctx, locks: service.locks, operations: service.operations }
+        : undefined,
+    ),
     ...computerTools(service.computer, service.files, owner, `task:${task.id}`, {
       signal: ctx.signal,
       before: async () => {

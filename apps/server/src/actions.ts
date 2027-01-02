@@ -8,6 +8,9 @@ import {
   proposalSchema,
 } from "../../../packages/domain/src/index.ts";
 import type { Store } from "./db.ts";
+import type { ReliabilityBreakerService } from "./engine/reliability/control.ts";
+import type { OperationLedgerService } from "./engine/reliability/operations.ts";
+import type { SpecCancelService } from "./engine/reliability/spec-cancel.ts";
 import { AppError } from "./errors.ts";
 import type { GuardCheckResult } from "./governance/guards.ts";
 import { assertToolPermission, classifyActionTier } from "./governance/policy.ts";
@@ -34,6 +37,10 @@ interface Options {
   onExecuted?: (owner: string, proposal: ActionProposal) => Promise<void>;
   connected: (owner: string) => Promise<boolean>;
   connection?: (owner: string) => Promise<{ id: string; account: string } | null>;
+  breaker?: () => ReliabilityBreakerService | undefined;
+  operations?: () => OperationLedgerService | undefined;
+  specCancel?: () => SpecCancelService | undefined;
+  execLeaseMs?: number;
   now?: () => number;
 }
 export class ActionService {
@@ -60,6 +67,8 @@ export class ActionService {
       if (existing) return existing;
     }
     const parsed = proposalSchema.parse(raw);
+    const breaker = this.options.breaker?.();
+    if (breaker) await breaker.assertWritesAllowed(parsed.kind);
     const connection = await this.options.connection?.(owner);
     if (this.options.connection && !connection)
       throw new AppError("Connect Google before preparing an action", 409);
@@ -74,9 +83,20 @@ export class ActionService {
           ? `Delete ${input.data.title}`
           : `${input.kind === "calendar.create" ? "Create" : "Update"} ${input.data.title}`;
     const createdAt = new Date(this.now()).toISOString();
+    const operationKey =
+      taskId && idempotencyKey
+        ? `op:v1:${taskId}:${input.kind}:${idempotencyKey}`
+        : idempotencyKey
+          ? `op:v1:action:${input.kind}:${idempotencyKey}`
+          : undefined;
+    const idempotencyToken = operationKey
+      ? createHash("sha256").update(`${owner}:${operationKey}`).digest("hex")
+      : undefined;
     const proposal: ActionProposal = {
       id,
       taskId,
+      ...(operationKey ? { operationKey } : {}),
+      ...(idempotencyToken ? { idempotencyToken } : {}),
       title,
       kind: input.kind,
       data: input.data,
@@ -162,6 +182,20 @@ export class ActionService {
         );
     }
     if (decision === "approve") {
+      const breaker = this.options.breaker?.();
+      if (breaker) await breaker.assertWritesAllowed(proposal.kind);
+      if (proposal.taskId) {
+        const specCancel = this.options.specCancel?.();
+        const cancelIntent = specCancel
+          ? await specCancel.getCancelIntent(owner, proposal.taskId)
+          : null;
+        if (cancelIntent) {
+          throw new AppError(
+            "Resume the task before approving this action. Cancelled tasks cannot execute.",
+            409,
+          );
+        }
+      }
       assertToolPermission(proposal.kind, { surface: "action_gate", approved: true });
       if (this.options.verifyGuard && proposal.resourceGuard) {
         const check = await this.options.verifyGuard(owner, proposal);
@@ -197,6 +231,15 @@ export class ActionService {
       decision === "deny" ? "Declined; no changes made" : "Approved; execution started",
     );
     if (decision === "deny") return claimed;
+    const leaseMs = this.options.execLeaseMs ?? 60_000;
+    const executorLeaseUntil = new Date(this.now() + leaseMs).toISOString();
+    await this.db.compareAndSwap(
+      owner,
+      "actions",
+      id,
+      { status: "executing" },
+      { executorLeaseUntil },
+    );
     if (claimed.taskId) {
       const task = await this.db.get<{ status: string }>(owner, "tasks", claimed.taskId);
       if (!task || !["running", "waiting_approval"].includes(task.status)) {
@@ -234,8 +277,30 @@ export class ActionService {
         error: error instanceof Error ? error.message : "Execution failed",
       };
     }
-    await this.db.put(owner, "actions", finished);
+    await this.db.put(owner, "actions", { ...finished, executorLeaseUntil: undefined });
     await this.record(owner, finished, finished.result ?? finished.error ?? finished.status);
+    if (finished.taskId) {
+      const specCancel = this.options.specCancel?.();
+      const cancelIntent = specCancel
+        ? await specCancel.getCancelIntent(owner, finished.taskId)
+        : null;
+      if (cancelIntent) {
+        if (finished.status === "succeeded") {
+          await specCancel
+            ?.recordObservedEffect(owner, finished.taskId, {
+              operationKey: finished.operationKey ?? finished.id,
+              operationKind: finished.kind,
+              resourceType: "action",
+              resourceId: finished.id,
+              summary: `${finished.title} already succeeded${finished.result ? `: ${finished.result}` : ""}`,
+              receipt: { result: finished.result ?? null, actionId: finished.id },
+              recordedAt: new Date(this.now()).toISOString(),
+            })
+            .catch(() => undefined);
+        }
+        await specCancel?.reconcileCancellation(owner, finished.taskId).catch(() => undefined);
+      }
+    }
     if (finished.status === "succeeded" && this.options.onExecuted) {
       await this.options.onExecuted(owner, finished).catch(() => undefined);
     }
@@ -271,7 +336,32 @@ export class ActionService {
     );
     const current = updated ?? (await this.db.get<ActionProposal>(owner, "actions", id));
     if (!current) throw new AppError("Action not found", 404);
-    if (updated) await this.record(owner, updated, check.detail);
+    if (updated) {
+      await this.record(owner, updated, check.detail);
+      if (updated.taskId) {
+        const specCancel = this.options.specCancel?.();
+        const cancelIntent = specCancel
+          ? await specCancel.getCancelIntent(owner, updated.taskId)
+          : null;
+        if (cancelIntent) {
+          if (updated.status === "succeeded") {
+            await specCancel
+              ?.recordObservedEffect(owner, updated.taskId, {
+                operationKey: updated.operationKey ?? updated.id,
+                operationKind: updated.kind,
+                resourceType: "action",
+                resourceId: updated.id,
+                ...(check.externalId ? { externalId: check.externalId } : {}),
+                summary: `${updated.title} confirmed applied via reconciliation: ${check.detail}`,
+                receipt: { detail: check.detail, externalId: check.externalId ?? null },
+                recordedAt: check.checkedAt,
+              })
+              .catch(() => undefined);
+          }
+          await specCancel?.reconcileCancellation(owner, updated.taskId).catch(() => undefined);
+        }
+      }
+    }
     return current;
   }
 
