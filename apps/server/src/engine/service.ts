@@ -387,19 +387,6 @@ export class AgentService {
     const parentNode = parentTaskId
       ? await this.specCancel.getTaskTreeNode(owner, parentTaskId)
       : null;
-    const requestedReliabilityMode: ReliabilityMode | undefined =
-      input.reliabilityMode ??
-      (input.input.reliabilityMode === "strict" || input.input.reliabilityMode === "legacy"
-        ? input.input.reliabilityMode
-        : undefined);
-    const parentReliabilityMode = parentTask
-      ? resolveReliabilityMode(this.config, parentTask)
-      : parentNode?.reliabilityMode;
-    const reliabilityMode = resolveNewTaskReliabilityMode(
-      this.config,
-      requestedReliabilityMode,
-      parentReliabilityMode,
-    );
     const rootTaskId =
       (typeof input.input.rootTaskId === "string" && input.input.rootTaskId.trim().length > 0
         ? input.input.rootTaskId.trim()
@@ -408,6 +395,37 @@ export class AgentService {
       parentTask?.rootTaskId ??
       parentTaskId ??
       id;
+    const rootTask =
+      rootTaskId !== id && rootTaskId !== parentTaskId
+        ? await this.db.get<AgentTask>(owner, "tasks", rootTaskId)
+        : null;
+    const rootNode =
+      rootTaskId !== id && rootTaskId !== parentTaskId
+        ? await this.specCancel.getTaskTreeNode(owner, rootTaskId)
+        : null;
+    const requestedReliabilityMode: ReliabilityMode | undefined =
+      input.reliabilityMode ??
+      (input.input.reliabilityMode === "strict" || input.input.reliabilityMode === "legacy"
+        ? input.input.reliabilityMode
+        : undefined);
+    const parentReliabilityMode: ReliabilityMode | undefined =
+      parentNode?.reliabilityMode === "strict"
+        ? "strict"
+        : parentTask
+          ? resolveReliabilityMode(this.config, parentTask)
+          : parentNode?.reliabilityMode;
+    const rootReliabilityMode: ReliabilityMode | undefined =
+      rootNode?.reliabilityMode === "strict"
+        ? "strict"
+        : rootTask
+          ? resolveReliabilityMode(this.config, rootTask)
+          : rootNode?.reliabilityMode;
+    const reliabilityMode = resolveNewTaskReliabilityMode(
+      this.config,
+      requestedReliabilityMode,
+      parentReliabilityMode,
+      rootReliabilityMode,
+    );
     const nodeDepth = parentNode
       ? parentNode.depth + 1
       : parentTaskId
@@ -435,6 +453,9 @@ export class AgentService {
         ...input.input,
         ...(input.brief ? { brief: input.brief } : {}),
         ...(parentSpecRevision !== undefined ? { parentSpecRevision } : {}),
+        ...(reliabilityMode === "strict" && input.input.reliabilityMode === "legacy"
+          ? { reliabilityMode: "strict" }
+          : {}),
       },
       state: {
         connectionId: (await this.workspace.connection(owner))?.id ?? null,

@@ -3,6 +3,8 @@ import { z } from "zod";
 import type { AgentTask } from "../../../../packages/domain/src/agent.ts";
 import { defineTool } from "../../../../packages/domain/src/chat.ts";
 import { spaceInputSchema } from "../../../../packages/domain/src/spaces.ts";
+import type { Config } from "../config.ts";
+import { shouldAutoGuardWrite } from "../engine/reliability/control.ts";
 import {
   FencingTokenRejectedError,
   OperationFrozenError,
@@ -26,6 +28,7 @@ export interface SpaceToolReliabilityContext {
   ctx: TaskContext;
   locks: ResourceLockService;
   operations: OperationLedgerService;
+  config?: Pick<Config, "reliabilityMode">;
 }
 
 export function spaceTools(
@@ -50,6 +53,11 @@ export function spaceTools(
     revision: z.number().int().positive(),
     stepKey: z.string().trim().min(1).max(200).optional(),
   });
+  const writeGuardActive = Boolean(
+    reliability &&
+      (reliability.task.reliabilityMode === "strict" ||
+        shouldAutoGuardWrite(reliability.config ?? { reliabilityMode: "opt_in" }, "local_write")),
+  );
 
   return [
     defineTool({
@@ -78,7 +86,7 @@ export function spaceTools(
       execute: async (input) => {
         await before();
         const { logicalKey: explicitLogicalKey, ...spaceInput } = input;
-        if (!reliability) {
+        if (!reliability || !writeGuardActive) {
           return summary(
             await service.create(
               owner,
@@ -210,7 +218,7 @@ export function spaceTools(
       parameters: updateSchema,
       execute: async ({ id, revision, stepKey, ...input }) => {
         await before();
-        if (!reliability) {
+        if (!reliability || !writeGuardActive) {
           return summary(
             await service.update(owner, id, revision, input, {
               actorType: "agent",
@@ -290,13 +298,11 @@ export function spaceTools(
               .catch(() => undefined);
             return {
               conflict: true,
+              code: error.code,
               lastActorType: error.lastActorType,
               expectedVersion: error.expectedVersion,
               currentVersion: error.currentVersion,
-              error:
-                error.lastActorType === "user"
-                  ? "Space was modified by the user. Do not overwrite user edits; re-read the space and use ask_user if merge is ambiguous."
-                  : error.message,
+              error: error.userMessage,
               ...(error.snapshot ? { currentSpace: error.snapshot } : {}),
             };
           }

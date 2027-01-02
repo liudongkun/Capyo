@@ -30,6 +30,7 @@ import { ComputerService, type DockerRunner, resolveComputerDeployment } from ".
 import { computerRoutes } from "./computer-routes.ts";
 import { assertApiDeploymentConfig, type Config } from "./config.ts";
 import type { Store } from "./db.ts";
+import { ReliabilityError } from "./engine/reliability/errors.ts";
 import { agentRoutes } from "./engine/routes.ts";
 import { AgentService } from "./engine/service.ts";
 import { AppError } from "./errors.ts";
@@ -83,6 +84,7 @@ export async function createApp(
     breaker: () => agent?.breaker,
     operations: () => agent?.operations,
     specCancel: () => agent?.specCancel,
+    reliabilityMode: config.reliabilityMode,
     execLeaseMs: config.operationExecLeaseMs,
     connection: async (owner) => {
       const googleConn = await workspace.connection(owner);
@@ -129,6 +131,20 @@ export async function createApp(
   app.onError((error, c) => {
     if (error instanceof z.ZodError)
       return c.json({ error: error.issues.map((i) => i.message).join("; ") }, 422);
+    if (error instanceof ReliabilityError) {
+      console.warn(`[OpenFuse] ${error.code}: ${error.message}`);
+      return c.json(
+        {
+          error: error.userMessage,
+          code: error.code,
+          details: {
+            ...error.getDiagnosticDetails(),
+            technicalMessage: error.message,
+          },
+        },
+        error.status,
+      );
+    }
     if (error instanceof AppError) return c.json({ error: error.message }, error.status);
     if (error.name === "PdfError" || error.name === "RecurringEventError")
       return c.json({ error: error.message }, 422);

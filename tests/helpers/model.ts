@@ -14,9 +14,10 @@ export async function modelFixture(
     dropAfterStart?: (index: number) => boolean;
     dropAfterText?: (index: number) => boolean;
     errorPart?: (index: number) => boolean;
+    usage?: (index: number) => { input_tokens: number; output_tokens: number } | null | undefined;
   } = {},
 ) {
-  const { errorStatus, dropAfterStart, dropAfterText, errorPart } = options;
+  const { errorStatus, dropAfterStart, dropAfterText, errorPart, usage: usageForStep } = options;
   const requests: { path: string; body: string }[] = [];
   const server = createServer(async (request, response) => {
     let body = "";
@@ -129,17 +130,22 @@ export async function modelFixture(
         item: { ...item, status: "completed" },
       });
     }
+    const customUsage = usageForStep ? usageForStep(index) : undefined;
+    const responseUsage =
+      customUsage === null
+        ? undefined
+        : {
+            input_tokens: customUsage?.input_tokens ?? 10,
+            output_tokens: customUsage?.output_tokens ?? 5,
+            input_tokens_details: { cached_tokens: 0 },
+            output_tokens_details: { reasoning_tokens: 0 },
+          };
     emit("response.completed", {
       response: {
         ...base,
         status: "completed",
         output: item ? [{ ...item, status: "completed" }] : [],
-        usage: {
-          input_tokens: 10,
-          output_tokens: 5,
-          input_tokens_details: { cached_tokens: 0 },
-          output_tokens_details: { reasoning_tokens: 0 },
-        },
+        ...(responseUsage ? { usage: responseUsage } : {}),
       },
     });
     response.end("data: [DONE]\n\n");

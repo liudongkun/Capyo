@@ -1,3 +1,4 @@
+import type { PermissionTier } from "../../../../../packages/domain/src/index.ts";
 import type {
   GlobalReliabilityPolicy,
   ReliabilityControlState,
@@ -6,6 +7,12 @@ import type {
 import type { Config } from "../../config.ts";
 import type { Store } from "../../db.ts";
 import { WritePausedError } from "./errors.ts";
+
+const GUARDED_WRITE_TIERS = new Set<PermissionTier>([
+  "local_write",
+  "external_write",
+  "destructive",
+]);
 
 const CONTROL_OWNER = "system";
 const CONTROL_KIND = "reliability-control";
@@ -52,18 +59,39 @@ export function resolveReliabilityMode(
 
 /**
  * Resolves the reliability mode to assign when creating a brand-new task.
- * Children inherit `"strict"` from a strict parent unless globally disabled (`off`).
+ * - `off`: globally disabled (`"legacy"`).
+ * - Downward monotonic inheritance: if parent or root ancestor is `"strict"`,
+ *   children MUST stay `"strict"` even if `"legacy"` was explicitly requested.
+ * - Root tasks (no strict ancestor) may explicitly opt into `"strict"` or `"legacy"`
+ *   under `"opt_in"` / `"all"`.
  */
 export function resolveNewTaskReliabilityMode(
   config: Pick<Config, "reliabilityMode">,
   requested?: ReliabilityMode,
   parentMode?: ReliabilityMode,
+  rootMode?: ReliabilityMode,
 ): ReliabilityMode {
   const policy: GlobalReliabilityPolicy = config.reliabilityMode ?? "opt_in";
   if (policy === "off") return "legacy";
+  if (parentMode === "strict" || rootMode === "strict") return "strict";
   if (requested === "strict" || requested === "legacy") return requested;
-  if (parentMode === "strict") return "strict";
   return policy === "all" ? "strict" : "legacy";
+}
+
+/**
+ * Determines whether the server should automatically activate write reliability guardrails
+ * based on tool risk tier, without requiring callers or models to manually pass `strict`.
+ * - Read-only tools (`read_only`) stay completely lightweight and friction-free.
+ * - Whenever `RELIABILITY_MODE !== "off"` (`opt_in` or `all`), write tools
+ *   (`local_write`, `external_write`, `destructive`) automatically engage thin write guardrails.
+ */
+export function shouldAutoGuardWrite(
+  config: Pick<Config, "reliabilityMode">,
+  toolTier: PermissionTier,
+): boolean {
+  const policy: GlobalReliabilityPolicy = config.reliabilityMode ?? "opt_in";
+  if (policy === "off") return false;
+  return GUARDED_WRITE_TIERS.has(toolTier);
 }
 
 export class ReliabilityBreakerService {

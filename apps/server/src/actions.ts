@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import type { AgentTask } from "../../../packages/domain/src/agent.ts";
 import {
   type ActionProposal,
   type ActionReconciliation,
@@ -7,9 +8,16 @@ import {
   type ProposalInput,
   proposalSchema,
 } from "../../../packages/domain/src/index.ts";
+import type { Config } from "./config.ts";
 import type { Store } from "./db.ts";
-import type { ReliabilityBreakerService } from "./engine/reliability/control.ts";
-import type { OperationLedgerService } from "./engine/reliability/operations.ts";
+import {
+  type ReliabilityBreakerService,
+  shouldAutoGuardWrite,
+} from "./engine/reliability/control.ts";
+import {
+  buildActionOperationKey,
+  type OperationLedgerService,
+} from "./engine/reliability/operations.ts";
 import type { SpecCancelService } from "./engine/reliability/spec-cancel.ts";
 import { AppError } from "./errors.ts";
 import type { GuardCheckResult } from "./governance/guards.ts";
@@ -40,6 +48,7 @@ interface Options {
   breaker?: () => ReliabilityBreakerService | undefined;
   operations?: () => OperationLedgerService | undefined;
   specCancel?: () => SpecCancelService | undefined;
+  reliabilityMode?: Config["reliabilityMode"];
   execLeaseMs?: number;
   now?: () => number;
 }
@@ -50,6 +59,12 @@ export class ActionService {
     private readonly options: Options,
   ) {
     this.now = options.now ?? Date.now;
+  }
+  private shouldGuardWrite(kind: ProposalInput["kind"]): boolean {
+    return shouldAutoGuardWrite(
+      { reliabilityMode: this.options.reliabilityMode },
+      classifyActionTier(kind),
+    );
   }
   async propose(
     owner: string,
@@ -67,8 +82,11 @@ export class ActionService {
       if (existing) return existing;
     }
     const parsed = proposalSchema.parse(raw);
-    const breaker = this.options.breaker?.();
-    if (breaker) await breaker.assertWritesAllowed(parsed.kind);
+    const guardWrite = this.shouldGuardWrite(parsed.kind);
+    if (guardWrite) {
+      const breaker = this.options.breaker?.();
+      if (breaker) await breaker.assertWritesAllowed(parsed.kind);
+    }
     const connection = await this.options.connection?.(owner);
     if (this.options.connection && !connection)
       throw new AppError("Connect Google before preparing an action", 409);
@@ -181,19 +199,22 @@ export class ActionService {
           409,
         );
     }
+    const guardWrite = this.shouldGuardWrite(proposal.kind);
     if (decision === "approve") {
-      const breaker = this.options.breaker?.();
-      if (breaker) await breaker.assertWritesAllowed(proposal.kind);
-      if (proposal.taskId) {
-        const specCancel = this.options.specCancel?.();
-        const cancelIntent = specCancel
-          ? await specCancel.getCancelIntent(owner, proposal.taskId)
-          : null;
-        if (cancelIntent) {
-          throw new AppError(
-            "Resume the task before approving this action. Cancelled tasks cannot execute.",
-            409,
-          );
+      if (guardWrite) {
+        const breaker = this.options.breaker?.();
+        if (breaker) await breaker.assertWritesAllowed(proposal.kind);
+        if (proposal.taskId) {
+          const specCancel = this.options.specCancel?.();
+          const cancelIntent = specCancel
+            ? await specCancel.getCancelIntent(owner, proposal.taskId)
+            : null;
+          if (cancelIntent) {
+            throw new AppError(
+              "Resume the task before approving this action. Cancelled tasks cannot execute.",
+              409,
+            );
+          }
         }
       }
       assertToolPermission(proposal.kind, { surface: "action_gate", approved: true });
@@ -240,8 +261,9 @@ export class ActionService {
       { status: "executing" },
       { executorLeaseUntil },
     );
+    let claimedTask: AgentTask | null = null;
     if (claimed.taskId) {
-      const task = await this.db.get<{ status: string }>(owner, "tasks", claimed.taskId);
+      const task = await this.db.get<AgentTask>(owner, "tasks", claimed.taskId);
       if (!task || !["running", "waiting_approval"].includes(task.status)) {
         await this.db.compareAndSwap<ActionProposal>(
           owner,
@@ -254,6 +276,57 @@ export class ActionService {
           "Resume the task before approving this action. Cancelled tasks cannot execute.",
           409,
         );
+      }
+      claimedTask = task;
+    }
+    const operations = guardWrite ? this.options.operations?.() : undefined;
+    let actionOpKey: string | undefined;
+    if (claimed.taskId && claimedTask && operations) {
+      actionOpKey =
+        claimed.operationKey ??
+        buildActionOperationKey(
+          claimedTask.rootTaskId ?? claimed.taskId,
+          claimed.taskId,
+          claimed.kind,
+          claimed.id,
+        );
+      try {
+        const began = await operations.beginOperation({
+          owner,
+          operationKey: actionOpKey,
+          taskId: claimed.taskId,
+          rootTaskId: claimedTask.rootTaskId ?? claimed.taskId,
+          runId: claimedTask.leaseId ?? claimed.id,
+          leaseFence: claimedTask.leaseFence ?? 1,
+          appliedRevision: claimedTask.specRevision ?? 1,
+          resourceType: "action",
+          resourceId: claimed.id,
+          operationKind: claimed.kind,
+          payloadHash: claimed.hash,
+          idempotencyToken: claimed.idempotencyToken,
+          allowWaitingApprovalTask: true,
+        });
+        if (began.status === "already_applied") {
+          const deduped: ActionProposal = {
+            ...claimed,
+            status: "succeeded",
+            result:
+              typeof began.intent.externalReceipt?.result === "string"
+                ? began.intent.externalReceipt.result
+                : (claimed.result ?? "Completed"),
+          };
+          await this.db.put(owner, "actions", { ...deduped, executorLeaseUntil: undefined });
+          return deduped;
+        }
+      } catch (error) {
+        await this.db.compareAndSwap<ActionProposal>(
+          owner,
+          "actions",
+          id,
+          { status: "executing" },
+          { status: "awaiting_review", executorLeaseUntil: undefined },
+        );
+        throw error;
       }
     }
     let finished: ActionProposal;
@@ -279,6 +352,26 @@ export class ActionService {
     }
     await this.db.put(owner, "actions", { ...finished, executorLeaseUntil: undefined });
     await this.record(owner, finished, finished.result ?? finished.error ?? finished.status);
+    if (actionOpKey && operations) {
+      if (finished.status === "succeeded") {
+        await operations
+          .completeOperation(
+            owner,
+            actionOpKey,
+            { actionId: finished.id, result: finished.result ?? null },
+            { resourceId: finished.id },
+          )
+          .catch(() => undefined);
+      } else if (finished.status === "outcome_unknown") {
+        await operations
+          .markUncertain(owner, actionOpKey, finished.error ?? "Action outcome unknown")
+          .catch(() => undefined);
+      } else {
+        await operations
+          .markOperationNotApplied(owner, actionOpKey, finished.error ?? "Execution failed")
+          .catch(() => undefined);
+      }
+    }
     if (finished.taskId) {
       const specCancel = this.options.specCancel?.();
       const cancelIntent = specCancel
@@ -338,6 +431,34 @@ export class ActionService {
     if (!current) throw new AppError("Action not found", 404);
     if (updated) {
       await this.record(owner, updated, check.detail);
+      if (updated.taskId && updated.operationKey && this.shouldGuardWrite(updated.kind)) {
+        const operations = this.options.operations?.();
+        if (operations) {
+          const existingOp = await operations
+            .getOperation(owner, updated.operationKey)
+            .catch(() => null);
+          if (existingOp) {
+            if (check.outcome === "confirmed_applied") {
+              await operations
+                .completeOperation(
+                  owner,
+                  updated.operationKey,
+                  {
+                    actionId: updated.id,
+                    detail: check.detail,
+                    externalId: check.externalId ?? null,
+                  },
+                  { resourceId: updated.id },
+                )
+                .catch(() => undefined);
+            } else if (check.outcome === "confirmed_not_applied") {
+              await operations
+                .markOperationNotApplied(owner, updated.operationKey, check.detail)
+                .catch(() => undefined);
+            }
+          }
+        }
+      }
       if (updated.taskId) {
         const specCancel = this.options.specCancel?.();
         const cancelIntent = specCancel

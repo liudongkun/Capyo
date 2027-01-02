@@ -10,6 +10,7 @@ import { type BudgetLedgerService, classifyTaskError } from "./reliability/budge
 import {
   BudgetDeadlineExceededError,
   BudgetInsufficientError,
+  formatUserFacingError,
   StaleRunError,
   TaskCancelledError,
 } from "./reliability/errors.ts";
@@ -397,7 +398,7 @@ export class TaskWorker {
             await tx.put(owner, "tasks", {
               ...current,
               status: "failed",
-              error: budgetErr.message,
+              error: budgetErr.userMessage,
               leaseId: null,
               leaseUntil: null,
               updatedAt: startedAt,
@@ -406,6 +407,14 @@ export class TaskWorker {
               `UPDATE task_tree_nodes SET status = 'failed', updated_at = $3::timestamptz WHERE owner = $1 AND task_id = $2`,
               [owner, current.id, startedAt],
             );
+            await tx.put(owner, "run-events", {
+              id: randomUUID(),
+              taskId: current.id,
+              date: startedAt,
+              kind: "error",
+              title: "Task deadline reached",
+              detail: budgetErr.message,
+            });
             return null;
           }
           throw budgetErr;
@@ -690,7 +699,10 @@ export class TaskWorker {
           );
         }
       } else if (error instanceof BudgetInsufficientError && task.reliabilityMode === "strict") {
-        const question = `Task budget is insufficient (${error.details.dimension}: requested ${error.details.requested}, available ${error.details.available}). Increase budget or confirm how to proceed.`;
+        const question = error.userMessage;
+        await event("status", "Task paused at budget limit", error.message).catch((eventError) =>
+          backgroundFailure("record budget pause event", eventError),
+        );
         await this.db.compareAndSwap(
           owner,
           "tasks",
@@ -723,6 +735,7 @@ export class TaskWorker {
         );
       } else {
         const detail = error instanceof Error ? error.message : "Task execution failed";
+        const userDetail = formatUserFacingError(error, "Task execution failed");
         const errorCategory =
           task.reliabilityMode === "strict" && this.budget ? classifyTaskError(error) : null;
         if (errorCategory === "transient_read" && this.budget) {
@@ -742,7 +755,7 @@ export class TaskWorker {
                 status: "retry_wait",
                 nextRunAt: decision.nextRunAt,
                 failureCount: decision.failureCount,
-                error: detail,
+                error: userDetail,
                 leaseId: null,
                 leaseUntil: null,
                 updatedAt: finishedAt,
@@ -816,7 +829,7 @@ export class TaskWorker {
               ...(task.reliabilityMode === "strict"
                 ? { failureCount: (task.failureCount ?? 0) + 1 }
                 : {}),
-              error: detail,
+              error: userDetail,
               leaseId: null,
               leaseUntil: null,
               updatedAt: finishedAt,

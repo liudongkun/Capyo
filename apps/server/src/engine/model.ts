@@ -22,9 +22,12 @@ import {
   subagentRolePrompt,
 } from "./loop/subagents.ts";
 import type { ForkPointer, ForkSnapshot } from "./loop/types.ts";
+import { shouldAutoGuardWrite } from "./reliability/control.ts";
 import {
   BudgetDeadlineExceededError,
   BudgetInsufficientError,
+  formatUserFacingError,
+  isReliabilityError,
   StaleRunError,
   TaskCancelledError,
 } from "./reliability/errors.ts";
@@ -94,12 +97,25 @@ export async function executeModelTask(
   const currentDepth = assertSubagentDepth(parentDepth);
   let outcome: Partial<AgentTask> | undefined;
   let fatalBoundaryError: StaleRunError | TaskCancelledError | LostLeaseError | undefined;
+  let budgetPauseError: BudgetInsufficientError | undefined;
+  let budgetFatalError: BudgetDeadlineExceededError | undefined;
   let abortAgentRun: (() => void) | undefined;
   const rootTaskId = task.rootTaskId ?? task.id;
   const hasStrictBudget =
     task.reliabilityMode === "strict" &&
     Boolean(await service.budget.getRootBudget(owner, rootTaskId));
   let toolCallSeq = 0;
+  const requestedOutputTokens =
+    typeof task.input.maxOutputTokens === "number" && task.input.maxOutputTokens > 0
+      ? Math.floor(task.input.maxOutputTokens)
+      : 1024;
+  const stepEstimatedInput = new Map<number, number>();
+  const reservedStepCalls = new Map<number, string>();
+  const settledStepCalls = new Set<string>();
+  const pendingStepCalls = new Set<string>();
+  let totalPromptTokens = 0;
+  let totalCompletionTokens = 0;
+  let completedSteps = 0;
   const captureAndRethrowBoundary = (error: unknown): never => {
     if (isFatalBoundaryError(error)) {
       fatalBoundaryError = error;
@@ -166,9 +182,15 @@ export async function executeModelTask(
               if (budgetErr instanceof BudgetInsufficientError) {
                 outcome = {
                   status: "waiting_input",
-                  question: `Tool call budget reached (${budgetErr.details.dimension}: requested ${budgetErr.details.requested}, available ${budgetErr.details.available}). Reply to approve more budget or finish.`,
+                  question: budgetErr.userMessage,
                 };
-                return { paused: true, error: budgetErr.message };
+                await ctx.event("status", "Tool call budget reached", budgetErr.message);
+                return {
+                  paused: true,
+                  error: budgetErr.userMessage,
+                  code: budgetErr.code,
+                  details: budgetErr.details,
+                };
               }
               if (budgetErr instanceof BudgetDeadlineExceededError) {
                 throw budgetErr;
@@ -186,9 +208,15 @@ export async function executeModelTask(
             ) {
               captureAndRethrowBoundary(error);
             }
-            const message = error instanceof Error ? error.message : "Tool failed";
-            await ctx.event("error", `${name} failed`, message);
-            return { error: message };
+            const technicalMessage = error instanceof Error ? error.message : "Tool failed";
+            const userMessage = formatUserFacingError(error, "Tool failed");
+            await ctx.event("error", `${name} failed`, technicalMessage);
+            return {
+              error: userMessage,
+              ...(isReliabilityError(error)
+                ? { code: error.code, details: error.getDiagnosticDetails() }
+                : {}),
+            };
           } finally {
             if (toolBudgetCallId) {
               await service.budget
@@ -254,8 +282,8 @@ export async function executeModelTask(
           captureAndRethrowBoundary(error);
         }
       },
-      task.reliabilityMode === "strict"
-        ? { task, ctx, locks: service.locks, operations: service.operations }
+      task.reliabilityMode === "strict" || shouldAutoGuardWrite(config, "local_write")
+        ? { task, ctx, locks: service.locks, operations: service.operations, config }
         : undefined,
     ),
     ...computerTools(service.computer, service.files, owner, `task:${task.id}`, {
@@ -581,7 +609,93 @@ export async function executeModelTask(
     tools,
     allowedTools,
     roleLabel: profile,
-    shouldContinue: () => outcome === undefined && fatalBoundaryError === undefined,
+    shouldContinue: () =>
+      outcome === undefined &&
+      fatalBoundaryError === undefined &&
+      budgetPauseError === undefined &&
+      budgetFatalError === undefined,
+    onStepStart: async ({ stepIndex, estimatedInputTokens }) => {
+      stepEstimatedInput.set(stepIndex, estimatedInputTokens);
+      if (!hasStrictBudget) return;
+      const callId = `${ctx.runId}:llm:step-${stepIndex}`;
+      const requestedTokens = estimatedInputTokens + requestedOutputTokens;
+      const requestedCostMicros = service.budget.estimateCostMicros(
+        llmTarget.modelSpec,
+        estimatedInputTokens,
+        requestedOutputTokens,
+      );
+      try {
+        await service.budget.reserve(owner, {
+          rootTaskId,
+          taskId: task.id,
+          runId: ctx.runId,
+          callId,
+          entryKind: "llm_call",
+          tokens: requestedTokens,
+          costMicros: requestedCostMicros,
+          allowShrink: true,
+          minUsableTokens: estimatedInputTokens + 64,
+        });
+        reservedStepCalls.set(stepIndex, callId);
+      } catch (budgetErr) {
+        if (budgetErr instanceof BudgetInsufficientError) {
+          budgetPauseError = budgetErr;
+          outcome = {
+            status: "waiting_input",
+            question: budgetErr.userMessage,
+          };
+          await ctx
+            .event("status", `Model step ${stepIndex} paused at budget limit`, budgetErr.message)
+            .catch(() => undefined);
+          abortAgentRun?.();
+          throw budgetErr;
+        }
+        if (budgetErr instanceof BudgetDeadlineExceededError) {
+          budgetFatalError = budgetErr;
+          abortAgentRun?.();
+          throw budgetErr;
+        }
+        throw budgetErr;
+      }
+    },
+    onStepFinish: async ({ stepIndex, usage, outputChars, errored, aborted }) => {
+      completedSteps++;
+      const callId = reservedStepCalls.get(stepIndex);
+      if (
+        usage &&
+        (usage.promptTokens > 0 || usage.completionTokens > 0 || usage.totalTokens > 0)
+      ) {
+        const promptTokens = usage.promptTokens;
+        const completionTokens = usage.completionTokens;
+        const stepTotalTokens = Math.max(usage.totalTokens, promptTokens + completionTokens);
+        totalPromptTokens += promptTokens;
+        totalCompletionTokens += completionTokens;
+        if (callId && !settledStepCalls.has(callId)) {
+          await service.budget
+            .settle(owner, {
+              runId: ctx.runId,
+              callId,
+              actualTokens: stepTotalTokens,
+              actualCostMicros: service.budget.estimateCostMicros(
+                llmTarget.modelSpec,
+                promptTokens,
+                completionTokens,
+              ),
+            })
+            .catch(() => undefined);
+          settledStepCalls.add(callId);
+        }
+        return;
+      }
+      if (callId && !settledStepCalls.has(callId) && !pendingStepCalls.has(callId)) {
+        await service.budget.markReceiptPending(owner, ctx.runId, callId).catch(() => undefined);
+        pendingStepCalls.add(callId);
+      }
+      if (!errored && !aborted) {
+        totalPromptTokens += stepEstimatedInput.get(stepIndex) ?? 1;
+        totalCompletionTokens += Math.max(0, Math.round(outputChars / 4));
+      }
+    },
     prompt: staticWorkerPrompt,
   });
   abortAgentRun = () => agent.abortRun();
@@ -649,45 +763,6 @@ export async function executeModelTask(
     context: [],
     forwardedProps: {},
   };
-  let llmBudgetCallId: string | null = null;
-  if (hasStrictBudget) {
-    const estInputTokens = Math.max(
-      1,
-      Math.ceil((staticWorkerPrompt.length + userContentParts.join("\n").length) / 4),
-    );
-    const requestedOutputTokens =
-      typeof task.input.maxOutputTokens === "number" && task.input.maxOutputTokens > 0
-        ? Math.floor(task.input.maxOutputTokens)
-        : 1024;
-    const requestedTokens = estInputTokens + requestedOutputTokens;
-    const requestedCostMicros = service.budget.estimateCostMicros(
-      llmTarget.modelSpec,
-      estInputTokens,
-      requestedOutputTokens,
-    );
-    llmBudgetCallId = `llm:${ctx.runId}:1`;
-    try {
-      await service.budget.reserve(owner, {
-        rootTaskId,
-        taskId: task.id,
-        runId: ctx.runId,
-        callId: llmBudgetCallId,
-        entryKind: "llm_call",
-        tokens: requestedTokens,
-        costMicros: requestedCostMicros,
-        allowShrink: true,
-        minUsableTokens: estInputTokens + 64,
-      });
-    } catch (budgetErr) {
-      if (budgetErr instanceof BudgetInsufficientError) {
-        return {
-          status: "waiting_input",
-          question: `Task budget is insufficient for the next model call (${budgetErr.details.dimension}: requested ${budgetErr.details.requested}, available ${budgetErr.details.available}). Reply to approve additional budget or wrap up.`,
-        };
-      }
-      throw budgetErr;
-    }
-  }
   let text = "";
   let runError: string | undefined;
   let lastUsage: Record<string, unknown> | undefined;
@@ -736,13 +811,21 @@ export async function executeModelTask(
       });
     });
   } catch (error) {
-    if (llmBudgetCallId) {
-      await service.budget
-        .markReceiptPending(owner, ctx.runId, llmBudgetCallId)
-        .catch(() => undefined);
+    for (const callId of reservedStepCalls.values()) {
+      if (!settledStepCalls.has(callId) && !pendingStepCalls.has(callId)) {
+        await service.budget.markReceiptPending(owner, ctx.runId, callId).catch(() => undefined);
+        pendingStepCalls.add(callId);
+      }
     }
     if (fatalBoundaryError) throw fatalBoundaryError;
-    throw error;
+    if (budgetFatalError) throw budgetFatalError;
+    if (!budgetPauseError) throw error;
+  }
+  for (const callId of reservedStepCalls.values()) {
+    if (!settledStepCalls.has(callId) && !pendingStepCalls.has(callId)) {
+      await service.budget.markReceiptPending(owner, ctx.runId, callId).catch(() => undefined);
+      pendingStepCalls.add(callId);
+    }
   }
   const providerPrompt = Number(
     lastUsage?.promptTokens ?? lastUsage?.inputTokens ?? lastUsage?.prompt_tokens ?? 0,
@@ -750,46 +833,46 @@ export async function executeModelTask(
   const providerCompletion = Number(
     lastUsage?.completionTokens ?? lastUsage?.outputTokens ?? lastUsage?.completion_tokens ?? 0,
   );
-  const estPrompt =
-    Number.isFinite(providerPrompt) && providerPrompt > 0
-      ? providerPrompt
-      : Math.max(
-          1,
-          Math.round((staticWorkerPrompt.length + userContentParts.join("\n").length) / 4),
-        );
-  const estCompletion =
-    Number.isFinite(providerCompletion) && providerCompletion > 0
-      ? providerCompletion
-      : Math.max(0, Math.round(text.length / 4));
-  if (llmBudgetCallId) {
-    if (runError && !lastUsage) {
-      await service.budget
-        .markReceiptPending(owner, ctx.runId, llmBudgetCallId)
-        .catch(() => undefined);
-    } else {
-      await service.budget
-        .settle(owner, {
-          runId: ctx.runId,
-          callId: llmBudgetCallId,
-          actualTokens: estPrompt + estCompletion,
-          actualCostMicros: service.budget.estimateCostMicros(
-            llmTarget.modelSpec,
-            estPrompt,
-            estCompletion,
-          ),
-        })
-        .catch(() => undefined);
-    }
+  const finalPromptTokens =
+    totalPromptTokens > 0
+      ? totalPromptTokens
+      : Number.isFinite(providerPrompt) && providerPrompt > 0
+        ? providerPrompt
+        : completedSteps > 0
+          ? Math.max(
+              1,
+              Math.round((staticWorkerPrompt.length + userContentParts.join("\n").length) / 4),
+            )
+          : 0;
+  const finalCompletionTokens =
+    totalCompletionTokens > 0
+      ? totalCompletionTokens
+      : Number.isFinite(providerCompletion) && providerCompletion > 0
+        ? providerCompletion
+        : completedSteps > 0
+          ? Math.max(0, Math.round(text.length / 4))
+          : 0;
+  if (completedSteps > 0 || finalPromptTokens > 0 || finalCompletionTokens > 0) {
+    void service.userLlm
+      .recordUsage(owner, {
+        promptTokens: finalPromptTokens,
+        completionTokens: finalCompletionTokens,
+        model: llmTarget.modelSpec,
+        source: llmTarget.source,
+      })
+      .catch(() => undefined);
   }
-  void service.userLlm
-    .recordUsage(owner, {
-      promptTokens: estPrompt,
-      completionTokens: estCompletion,
-      model: llmTarget.modelSpec,
-      source: llmTarget.source,
-    })
-    .catch(() => undefined);
   if (fatalBoundaryError) throw fatalBoundaryError;
+  if (budgetFatalError) throw budgetFatalError;
+  if (budgetPauseError) {
+    return (
+      outcome ?? {
+        status: "waiting_input",
+        question: budgetPauseError.userMessage,
+        ...(text ? { state: { ...task.state, lastUpdate: text } } : {}),
+      }
+    );
+  }
   if (runError) throw new Error(runError);
   if (text) await ctx.event("step", "Agent update", text.slice(0, 12000));
   return (

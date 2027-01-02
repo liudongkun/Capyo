@@ -193,6 +193,115 @@ export function convertMessagesToTanStack(messages: readonly Message[]): ModelMe
   return out;
 }
 
+export interface ModelStepUsage {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  raw?: Record<string, unknown>;
+}
+
+export interface ModelStepStartInfo {
+  stepIndex: number;
+  estimatedInputTokens: number;
+  messageCount: number;
+}
+
+export interface ModelStepFinishInfo {
+  stepIndex: number;
+  usage?: ModelStepUsage;
+  outputChars: number;
+  errored: boolean;
+  aborted: boolean;
+  error?: unknown;
+}
+
+function estimateStepInputTokens(
+  systemPrompts: readonly unknown[] | undefined,
+  messages: readonly unknown[] | undefined,
+): number {
+  let chars = 0;
+  if (Array.isArray(systemPrompts)) {
+    for (const prompt of systemPrompts) {
+      if (typeof prompt === "string") chars += prompt.length;
+      else if (
+        prompt &&
+        typeof prompt === "object" &&
+        "content" in prompt &&
+        typeof (prompt as { content?: unknown }).content === "string"
+      ) {
+        chars += (prompt as { content: string }).content.length;
+      }
+    }
+  }
+  if (Array.isArray(messages)) {
+    for (const message of messages) {
+      if (!message || typeof message !== "object") continue;
+      const rec = message as Record<string, unknown>;
+      if (typeof rec.content === "string") chars += rec.content.length;
+      else if (rec.content != null) chars += JSON.stringify(rec.content).length;
+      if (rec.toolCalls != null) chars += JSON.stringify(rec.toolCalls).length;
+    }
+  }
+  return Math.max(1, Math.ceil(chars / 4));
+}
+
+function extractStepUsageFromEvent(ev: Record<string, unknown>): ModelStepUsage | undefined {
+  const metadata =
+    ev.metadata && typeof ev.metadata === "object"
+      ? (ev.metadata as Record<string, unknown>)
+      : undefined;
+  const tanstackMeta =
+    metadata?.tanstack && typeof metadata.tanstack === "object"
+      ? (metadata.tanstack as Record<string, unknown>)
+      : undefined;
+  const rawUsage = ev.usage ?? tanstackMeta?.usage;
+  if (!rawUsage) return undefined;
+  if (Array.isArray(rawUsage)) {
+    if (rawUsage.length === 0) return undefined;
+    let promptTokens = 0;
+    let completionTokens = 0;
+    let totalTokens = 0;
+    let found = false;
+    for (const entry of rawUsage) {
+      if (!entry || typeof entry !== "object") continue;
+      const rec = entry as Record<string, unknown>;
+      const p = Number(rec.promptTokens ?? rec.inputTokens ?? rec.prompt_tokens ?? 0);
+      const c = Number(rec.completionTokens ?? rec.outputTokens ?? rec.completion_tokens ?? 0);
+      const t = Number(rec.totalTokens ?? rec.total_tokens ?? 0);
+      if (Number.isFinite(p) && p > 0) {
+        promptTokens += p;
+        found = true;
+      }
+      if (Number.isFinite(c) && c > 0) {
+        completionTokens += c;
+        found = true;
+      }
+      if (Number.isFinite(t) && t > 0) {
+        totalTokens += t;
+        found = true;
+      }
+    }
+    if (!found) return undefined;
+    return {
+      promptTokens,
+      completionTokens,
+      totalTokens: totalTokens > 0 ? totalTokens : promptTokens + completionTokens,
+    };
+  }
+  if (typeof rawUsage === "object") {
+    const rec = rawUsage as Record<string, unknown>;
+    const p = Number(rec.promptTokens ?? rec.inputTokens ?? rec.prompt_tokens ?? 0);
+    const c = Number(rec.completionTokens ?? rec.outputTokens ?? rec.completion_tokens ?? 0);
+    const t = Number(rec.totalTokens ?? rec.total_tokens ?? 0);
+    const promptTokens = Number.isFinite(p) && p > 0 ? p : 0;
+    const completionTokens = Number.isFinite(c) && c > 0 ? c : 0;
+    const totalTokens = Number.isFinite(t) && t > 0 ? t : promptTokens + completionTokens;
+    if (promptTokens === 0 && completionTokens === 0 && totalTokens === 0) return undefined;
+    return { promptTokens, completionTokens, totalTokens, raw: rec };
+  }
+  return undefined;
+}
+
 export interface LocalModelAgent {
   run(input: RunAgentInput): Observable<BaseEvent>;
   abortRun(): void;
@@ -217,6 +326,10 @@ export function tanstackAgent(options: {
   prompt: string;
   /** Checked between model turns, after the current turn's tools have settled. */
   shouldContinue?: () => boolean;
+  /** Invoked before each underlying LLM request step (0-indexed). Throwing blocks that request. */
+  onStepStart?: (info: ModelStepStartInfo) => void | Promise<void>;
+  /** Invoked after each underlying LLM request step settles with its per-step usage receipt. */
+  onStepFinish?: (info: ModelStepFinishInfo) => void | Promise<void>;
   /** Said when the step limit, not the model, ends a run; otherwise the reply just stops. */
   stepLimitNote?: string;
 }): LocalModelAgent {
@@ -273,8 +386,96 @@ export function tanstackAgent(options: {
               runId: input.runId,
             });
 
+            const baseAdapter = resolveModelAdapter(options.model, options.adapterOverride);
+            let stepIndex = 0;
+            const adapter =
+              options.onStepStart || options.onStepFinish
+                ? new Proxy(baseAdapter, {
+                    get(target, prop) {
+                      if (prop === "chatStream") {
+                        const rawChatStream = target.chatStream.bind(target) as unknown as (
+                          opts: Record<string, unknown>,
+                        ) => AsyncIterable<unknown>;
+                        return async function* (streamOptions: Record<string, unknown>) {
+                          const currentStep = stepIndex++;
+                          const messages = Array.isArray(streamOptions.messages)
+                            ? streamOptions.messages
+                            : undefined;
+                          const systemPrompts = Array.isArray(streamOptions.systemPrompts)
+                            ? streamOptions.systemPrompts
+                            : undefined;
+                          const requestObj =
+                            streamOptions.request && typeof streamOptions.request === "object"
+                              ? (streamOptions.request as { signal?: AbortSignal })
+                              : undefined;
+                          const estimatedInputTokens = estimateStepInputTokens(
+                            systemPrompts,
+                            messages,
+                          );
+                          if (options.onStepStart) {
+                            await options.onStepStart({
+                              stepIndex: currentStep,
+                              estimatedInputTokens,
+                              messageCount: messages?.length ?? 0,
+                            });
+                          }
+                          let stepUsage: ModelStepUsage | undefined;
+                          let outputChars = 0;
+                          let stepErrored = false;
+                          let stepError: unknown;
+                          try {
+                            for await (const rawChunk of rawChatStream(streamOptions)) {
+                              const rawEv = rawChunk as unknown as Record<string, unknown>;
+                              if (
+                                (rawEv.type === EventType.TEXT_MESSAGE_CHUNK ||
+                                  rawEv.type === EventType.TEXT_MESSAGE_CONTENT ||
+                                  rawEv.type === EventType.TOOL_CALL_ARGS) &&
+                                typeof rawEv.delta === "string"
+                              ) {
+                                outputChars += rawEv.delta.length;
+                              }
+                              if (rawEv.type === EventType.RUN_FINISHED) {
+                                const parsedUsage = extractStepUsageFromEvent(rawEv);
+                                if (parsedUsage) stepUsage = parsedUsage;
+                              }
+                              if (rawEv.type === EventType.RUN_ERROR) {
+                                stepErrored = true;
+                                stepError = new Error(
+                                  typeof rawEv.message === "string"
+                                    ? rawEv.message
+                                    : "Model step error",
+                                );
+                              }
+                              yield rawChunk;
+                            }
+                          } catch (error) {
+                            stepErrored = true;
+                            stepError = error;
+                            throw error;
+                          } finally {
+                            if (options.onStepFinish) {
+                              await options.onStepFinish({
+                                stepIndex: currentStep,
+                                usage: stepUsage,
+                                outputChars,
+                                errored: stepErrored,
+                                aborted: Boolean(
+                                  requestObj?.signal?.aborted || abortController.signal.aborted,
+                                ),
+                                error: stepError,
+                              });
+                            }
+                          }
+                        };
+                      }
+                      const value = Reflect.get(target, prop, target);
+                      return typeof value === "function" ? value.bind(target) : value;
+                    },
+                  })
+                : baseAdapter;
+
             const stream = chat({
-              adapter: resolveModelAdapter(options.model, options.adapterOverride),
+              adapter,
               messages: convertMessagesToTanStack(messagesWithContext),
               systemPrompts: options.prompt ? [options.prompt] : [],
               tools: serverTools,
@@ -285,6 +486,10 @@ export function tanstackAgent(options: {
               abortController,
             });
 
+            let cumulativePromptTokens = 0;
+            let cumulativeCompletionTokens = 0;
+            let cumulativeTotalTokens = 0;
+            let hasCumulativeUsage = false;
             let lastUsage: Record<string, unknown> | undefined;
             for await (const chunk of stream) {
               if (abortController.signal.aborted) break;
@@ -294,7 +499,16 @@ export function tanstackAgent(options: {
                 continue;
               }
               if (ev.type === EventType.RUN_FINISHED) {
-                // Hold inner per-step RUN_FINISHED until the full tool loop finishes.
+                // Accumulate per-step usage until the full tool loop finishes.
+                const stepUsage = extractStepUsageFromEvent(
+                  ev as unknown as Record<string, unknown>,
+                );
+                if (stepUsage) {
+                  cumulativePromptTokens += stepUsage.promptTokens;
+                  cumulativeCompletionTokens += stepUsage.completionTokens;
+                  cumulativeTotalTokens += stepUsage.totalTokens;
+                  hasCumulativeUsage = true;
+                }
                 if (ev.usage && typeof ev.usage === "object") {
                   lastUsage = ev.usage as Record<string, unknown>;
                 }
@@ -315,11 +529,19 @@ export function tanstackAgent(options: {
 
             if (!errored && !abortController.signal.aborted) {
               finished = true;
+              const finalUsage = hasCumulativeUsage
+                ? {
+                    ...(lastUsage && !Array.isArray(lastUsage) ? lastUsage : {}),
+                    promptTokens: cumulativePromptTokens,
+                    completionTokens: cumulativeCompletionTokens,
+                    totalTokens: cumulativeTotalTokens,
+                  }
+                : lastUsage;
               subscriber.next({
                 type: EventType.RUN_FINISHED,
                 threadId: input.threadId,
                 runId: input.runId,
-                ...(lastUsage ? { usage: lastUsage } : {}),
+                ...(finalUsage ? { usage: finalUsage } : {}),
               });
             }
             subscriber.complete();

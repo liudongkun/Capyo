@@ -20,8 +20,10 @@ import {
   ReliabilityBreakerService,
   resolveNewTaskReliabilityMode,
   resolveReliabilityMode,
+  shouldAutoGuardWrite,
 } from "../apps/server/src/engine/reliability/control.ts";
 import {
+  BudgetDeadlineExceededError,
   BudgetInsufficientError,
   FencingTokenRejectedError,
   OperationFrozenError,
@@ -299,6 +301,29 @@ describe("Phase 1A: transaction engine, schema migrations, and breaker controls"
       resolveNewTaskReliabilityMode({ reliabilityMode: "all" }, "legacy", undefined),
       "legacy",
     );
+    // Strict parent or strict root ancestor MUST NOT be downgraded to legacy by child request.
+    assert.equal(
+      resolveNewTaskReliabilityMode({ reliabilityMode: "opt_in" }, "legacy", "strict"),
+      "strict",
+    );
+    assert.equal(
+      resolveNewTaskReliabilityMode({ reliabilityMode: "all" }, "legacy", "strict"),
+      "strict",
+    );
+    assert.equal(
+      resolveNewTaskReliabilityMode({ reliabilityMode: "opt_in" }, "legacy", "legacy", "strict"),
+      "strict",
+    );
+    // Risk-based auto write guardrail policy helper
+    assert.equal(shouldAutoGuardWrite({ reliabilityMode: "off" }, "local_write"), false);
+    assert.equal(shouldAutoGuardWrite({ reliabilityMode: "off" }, "external_write"), false);
+    assert.equal(shouldAutoGuardWrite({ reliabilityMode: "off" }, "destructive"), false);
+    assert.equal(shouldAutoGuardWrite({ reliabilityMode: "opt_in" }, "read_only"), false);
+    assert.equal(shouldAutoGuardWrite({ reliabilityMode: "opt_in" }, "local_write"), true);
+    assert.equal(shouldAutoGuardWrite({ reliabilityMode: "opt_in" }, "external_write"), true);
+    assert.equal(shouldAutoGuardWrite({ reliabilityMode: "opt_in" }, "destructive"), true);
+    assert.equal(shouldAutoGuardWrite({ reliabilityMode: "all" }, "read_only"), false);
+    assert.equal(shouldAutoGuardWrite({ reliabilityMode: "all" }, "local_write"), true);
 
     // Breaker persistence across store restarts + env override
     const dir = await mkdtemp(join(tmpdir(), "openfuse-breaker-"));
@@ -1925,7 +1950,7 @@ describe("Phase 1D: tree-wide atomic budget ledger, overrun settlement, and tran
 
       const pausedAfter = await server.agent.getTask(owner, pausedBudgetTask.id);
       assert.equal(pausedAfter.status, "waiting_input");
-      assert.ok(pausedAfter.question?.includes("budget"));
+      assert.ok(pausedAfter.question?.includes("额度"));
 
       const trans1 = await server.agent.getTask(owner, transientTask.id);
       assert.equal(trans1.status, "retry_wait");
@@ -1955,6 +1980,503 @@ describe("Phase 1D: tree-wide atomic budget ledger, overrun settlement, and tran
       assert.ok(trans3.error?.includes("retry limit exceeded"));
       // Active run slot must be released back to 0.
       assert.equal((await budget.getRootBudget(owner, transientTask.id))?.activeRuns, 0);
+    } finally {
+      await server.agent.stop();
+      await db.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Pre-Muse reliability tuning: strict inheritance, per-step metering, auto write guardrails, and plain-language errors", () => {
+  test("strict parent tree forces child tasks to remain strict even when reliabilityMode='legacy' is explicitly passed", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "openfuse-strict-inherit-"));
+    const db = await createStore();
+    const server = await createApp(db, makeTestConfig(dir, { reliabilityMode: "opt_in" }));
+    const owner = "local-user";
+
+    try {
+      const strictParent = await server.agent.createTask(owner, {
+        title: "Strict Root",
+        prompt: "Protected parent task",
+        reliabilityMode: "strict",
+      });
+      assert.equal(strictParent.reliabilityMode, "strict");
+
+      const attemptedLegacyChild = await server.agent.createTask(owner, {
+        title: "Child attempting downgrade",
+        prompt: "Should stay strict",
+        reliabilityMode: "legacy",
+        input: {
+          parentTaskId: strictParent.id,
+          reliabilityMode: "legacy",
+        },
+      });
+      assert.equal(attemptedLegacyChild.reliabilityMode, "strict");
+      assert.equal(attemptedLegacyChild.input.reliabilityMode, "strict");
+      const childNode = await server.agent.specCancel.getTaskTreeNode(
+        owner,
+        attemptedLegacyChild.id,
+      );
+      assert.equal(childNode?.reliabilityMode, "strict");
+
+      // Grandchild referencing strict root cannot escape either.
+      const grandChild = await server.agent.createTask(owner, {
+        title: "Grandchild attempting downgrade",
+        prompt: "Should also stay strict",
+        reliabilityMode: "legacy",
+        input: {
+          parentTaskId: attemptedLegacyChild.id,
+          rootTaskId: strictParent.id,
+          reliabilityMode: "legacy",
+        },
+      });
+      assert.equal(grandChild.reliabilityMode, "strict");
+
+      // Root task under opt_in still allows explicit legacy or strict.
+      const legacyRoot = await server.agent.createTask(owner, {
+        title: "Legacy Root",
+        prompt: "Normal lightweight root task",
+        reliabilityMode: "legacy",
+      });
+      assert.equal(legacyRoot.reliabilityMode, "legacy");
+    } finally {
+      await server.agent.stop();
+      await db.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("executeModelTask meters multi-step LLM calls per step, accumulates total usage, blocks overspend before step 2, and marks missing usage pending_receipt", async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "openfuse-per-step-budget-"));
+    const db = await createStore();
+    const owner = "local-user";
+
+    let mode: "multi_ok" | "exhaust_step1" | "missing_receipt" = "multi_ok";
+    const { requests } = await modelFixture(
+      t,
+      (index) => {
+        if (mode === "multi_ok") {
+          if (index === 0) return { name: "read_workspace", arguments: { section: "files" } };
+          if (index === 1) return { name: "set_plan", arguments: { steps: ["Step 1", "Step 2"] } };
+          if (index === 2) {
+            return {
+              name: "finish_task",
+              arguments: { summary: "Finished after 3 metered model steps." },
+            };
+          }
+          return undefined;
+        }
+        if (mode === "exhaust_step1") {
+          if (index === 0) return { name: "read_workspace", arguments: { section: "files" } };
+          return { name: "finish_task", arguments: { summary: "Should never reach step 2." } };
+        }
+        // missing_receipt
+        if (index === 0) {
+          return {
+            name: "finish_task",
+            arguments: { summary: "Done without usage receipt." },
+          };
+        }
+        return undefined;
+      },
+      {
+        usage: (index) => {
+          if (mode === "multi_ok") {
+            const perStep = [
+              { input_tokens: 120, output_tokens: 30 },
+              { input_tokens: 180, output_tokens: 40 },
+              { input_tokens: 240, output_tokens: 50 },
+            ];
+            return perStep[index] ?? { input_tokens: 10, output_tokens: 5 };
+          }
+          if (mode === "exhaust_step1") {
+            return { input_tokens: 700, output_tokens: 200 };
+          }
+          // missing_receipt -> omit usage completely
+          return null;
+        },
+      },
+    );
+
+    const server = await createApp(
+      db,
+      makeTestConfig(dir, {
+        agentBackend: "model",
+        model: "openai/fixture",
+      }),
+    );
+
+    try {
+      // 1. Multi-step 3-round run: verify 3 separate ledger entries and exact cumulative totals.
+      mode = "multi_ok";
+      requests.length = 0;
+      const multiTask = await server.agent.createTask(owner, {
+        title: "Multi-step metered task",
+        prompt: "Inspect files, set a plan, and finish.",
+        reliabilityMode: "strict",
+        input: {
+          budget: { tokenLimit: 5_000 },
+        },
+      });
+      await server.agent.worker.tick();
+
+      const multiDone = await server.agent.getTask(owner, multiTask.id);
+      assert.equal(multiDone.status, "succeeded", multiDone.error ?? multiDone.question);
+      const multiWorkerReqs = requests.filter(
+        (req) => !req.body.includes("main-brain handoff reviewer"),
+      );
+      assert.equal(multiWorkerReqs.length, 3);
+
+      const multiRuns = await server.agent.specCancel.listTaskRuns(owner, multiTask.id);
+      assert.equal(multiRuns.length, 1);
+      const multiRunId = multiRuns[0].runId;
+
+      const llmEntriesRes = await db.rawQuery<{
+        call_id: string;
+        status: string;
+        actual_tokens: string | null;
+      }>(
+        `SELECT call_id, status, actual_tokens::text
+         FROM budget_ledger_entries
+         WHERE owner = $1 AND run_id = $2 AND entry_kind = 'llm_call'
+         ORDER BY call_id ASC`,
+        [owner, multiRunId],
+      );
+      assert.deepEqual(
+        llmEntriesRes.rows.map((r) => ({
+          callId: r.call_id,
+          status: r.status,
+          actualTokens: Number(r.actual_tokens),
+        })),
+        [
+          { callId: `${multiRunId}:llm:step-0`, status: "settled", actualTokens: 150 },
+          { callId: `${multiRunId}:llm:step-1`, status: "settled", actualTokens: 220 },
+          { callId: `${multiRunId}:llm:step-2`, status: "settled", actualTokens: 290 },
+        ],
+      );
+
+      const multiBudget = await server.agent.budget.getRootBudget(owner, multiTask.id);
+      assert.equal(multiBudget?.tokensSpent, 660);
+      assert.equal(multiBudget?.tokensReserved, 0);
+
+      // 2. Balance runs out before step 1 -> hard-block step 1 before hitting the model provider!
+      mode = "exhaust_step1";
+      requests.length = 0;
+      const tightTask = await server.agent.createTask(owner, {
+        title: "Tight budget multi-step task",
+        prompt: "Read files then try to continue.",
+        reliabilityMode: "strict",
+        input: {
+          maxOutputTokens: 256,
+          budget: { tokenLimit: 1_000 },
+        },
+      });
+      await server.agent.worker.tick();
+
+      const tightWorkerReqs = requests.filter(
+        (req) => !req.body.includes("main-brain handoff reviewer"),
+      );
+      assert.equal(
+        tightWorkerReqs.length,
+        1,
+        "Step 1 must be hard-blocked before any second HTTP request hits the model provider",
+      );
+
+      const tightAfter = await server.agent.getTask(owner, tightTask.id);
+      assert.equal(tightAfter.status, "waiting_input");
+      assert.ok(tightAfter.question?.includes("额度"));
+
+      const tightRuns = await server.agent.specCancel.listTaskRuns(owner, tightTask.id);
+      const tightRunId = tightRuns[0].runId;
+      const tightEntries = await db.rawQuery<{
+        call_id: string;
+        status: string;
+        actual_tokens: string | null;
+      }>(
+        `SELECT call_id, status, actual_tokens::text
+         FROM budget_ledger_entries
+         WHERE owner = $1 AND run_id = $2 AND entry_kind = 'llm_call'
+         ORDER BY call_id ASC`,
+        [owner, tightRunId],
+      );
+      assert.equal(tightEntries.rows.length, 1);
+      assert.equal(tightEntries.rows[0].call_id, `${tightRunId}:llm:step-0`);
+      assert.equal(tightEntries.rows[0].status, "settled");
+      assert.equal(Number(tightEntries.rows[0].actual_tokens), 900);
+
+      const tightBudget = await server.agent.budget.getRootBudget(owner, tightTask.id);
+      assert.equal(tightBudget?.tokensSpent, 900);
+      assert.equal(tightBudget?.tokensReserved, 0);
+      assert.equal(tightBudget?.tokensOverrun, 0);
+
+      // 3. Missing usage receipt marks that step's ledger entry as pending_receipt.
+      mode = "missing_receipt";
+      requests.length = 0;
+      const missingTask = await server.agent.createTask(owner, {
+        title: "Missing usage receipt task",
+        prompt: "Finish without provider usage metadata.",
+        reliabilityMode: "strict",
+        input: {
+          budget: { tokenLimit: 4_000 },
+        },
+      });
+      await server.agent.worker.tick();
+
+      const missingRuns = await server.agent.specCancel.listTaskRuns(owner, missingTask.id);
+      const missingRunId = missingRuns[0].runId;
+      const missingEntry = await server.agent.budget.getLedgerEntry(
+        owner,
+        missingRunId,
+        `${missingRunId}:llm:step-0`,
+      );
+      assert.equal(missingEntry?.status, "pending_receipt");
+      const missingBudget = await server.agent.budget.getRootBudget(owner, missingTask.id);
+      assert.ok((missingBudget?.tokensReserved ?? 0) > 0);
+    } finally {
+      await server.agent.stop();
+      await db.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("default opt_in auto-guards spaceTools writes without manual strict mode while keeping read_only tools friction-free", async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "openfuse-auto-guard-"));
+    const db = await createStore();
+    const owner = "local-user";
+
+    let stepCalls: ({ name: string; arguments: object } | undefined)[] = [];
+    const { requests } = await modelFixture(t, (index) => stepCalls[index]);
+
+    const server = await createApp(
+      db,
+      makeTestConfig(dir, {
+        reliabilityMode: "opt_in",
+        agentBackend: "model",
+        model: "openai/fixture",
+      }),
+    );
+
+    try {
+      // Create a space first (revision 1), then user manually edits it to revision 2.
+      const board = await server.agent.spaces.create(owner, {
+        title: "My Board",
+        description: "v1",
+        html: "<html><body>Initial</body></html>",
+      });
+      await server.agent.spaces.update(owner, board.id, 1, {
+        title: "My Board",
+        description: "User edited",
+        html: "<html><body>User manual edit</body></html>",
+      });
+
+      // Default opt_in task WITHOUT manually setting reliabilityMode: "strict".
+      const legacyTask = await server.agent.createTask(owner, {
+        title: "Update board with stale revision",
+        prompt: "Update My Board",
+        input: { profile: "space_builder" },
+      });
+      assert.equal(legacyTask.reliabilityMode, "legacy");
+
+      stepCalls = [
+        {
+          name: "update_space",
+          arguments: {
+            id: board.id,
+            revision: 1,
+            title: "My Board",
+            description: "Agent clobber attempt",
+            html: "<html><body>Overwritten</body></html>",
+          },
+        },
+        {
+          name: "create_space",
+          arguments: {
+            logicalKey: "board:auto-idempotent",
+            title: "Auto Guarded Board",
+            description: "First create",
+            html: "<html><body>Created once</body></html>",
+          },
+        },
+        {
+          name: "create_space",
+          arguments: {
+            logicalKey: "board:auto-idempotent",
+            title: "Auto Guarded Board",
+            description: "Duplicate create",
+            html: "<html><body>Should dedupe</body></html>",
+          },
+        },
+        {
+          name: "finish_task",
+          arguments: { summary: "Handled conflict and idempotent create." },
+        },
+      ];
+      await server.agent.worker.tick();
+
+      // User's edit must NOT be overwritten!
+      const persisted = await server.agent.spaces.get(owner, board.id);
+      assert.equal(persisted.revision, 2);
+      assert.equal(persisted.html, "<html><body>User manual edit</body></html>");
+
+      // Tool output returned to model must include plain-language Chinese conflict message.
+      const toolOutputs = requests
+        .filter((req) => !req.body.includes("main-brain handoff reviewer"))
+        .flatMap((req) => {
+          const parsed = JSON.parse(req.body) as {
+            input?: { type?: string; output?: string }[];
+          };
+          return (parsed.input ?? [])
+            .filter(
+              (item) => item.type === "function_call_output" && typeof item.output === "string",
+            )
+            .map((item) => JSON.parse(item.output as string) as Record<string, unknown>);
+        });
+      const conflictOutput = toolOutputs.find((out) => out.conflict === true);
+      assert.ok(conflictOutput, "Auto write guard must surface user-edit conflict");
+      assert.equal(conflictOutput.lastActorType, "user");
+      assert.ok(
+        typeof conflictOutput.error === "string" &&
+          conflictOutput.error.includes("你刚刚修改过这项内容"),
+      );
+
+      // Idempotent create_space created exactly one board for logicalKey.
+      const allSpaces = await server.agent.spaces.list(owner);
+      assert.equal(allSpaces.filter((s) => s.title === "Auto Guarded Board").length, 1);
+
+      // Enable write pause breaker: read_space / list_spaces still work; create_space is blocked!
+      await server.agent.breaker.setWritePause(true, { reason: "Pause drill", updatedBy: "ops" });
+
+      requests.length = 0;
+      const pausedWriteTask = await server.agent.createTask(owner, {
+        title: "Read allowed, write paused",
+        prompt: "List and read spaces, then attempt to create a space.",
+        input: { profile: "space_builder" },
+      });
+      assert.equal(pausedWriteTask.reliabilityMode, "legacy");
+
+      stepCalls = [
+        { name: "list_spaces", arguments: {} },
+        { name: "read_space", arguments: { id: board.id } },
+        {
+          name: "create_space",
+          arguments: {
+            logicalKey: "board:blocked-by-breaker",
+            title: "Blocked Board",
+            description: "Should be blocked",
+            html: "<html><body>Blocked</body></html>",
+          },
+        },
+        { name: "finish_task", arguments: { summary: "Read worked while write paused." } },
+      ];
+      await server.agent.worker.tick();
+
+      const spacesAfterPause = await server.agent.spaces.list(owner);
+      assert.equal(
+        spacesAfterPause.some((s) => s.title === "Blocked Board"),
+        false,
+        "create_space must be blocked when write breaker is paused even on default opt_in task",
+      );
+
+      const pausedOutputs = requests
+        .filter((req) => !req.body.includes("main-brain handoff reviewer"))
+        .flatMap((req) => {
+          const parsed = JSON.parse(req.body) as {
+            input?: { type?: string; output?: string }[];
+          };
+          return (parsed.input ?? [])
+            .filter(
+              (item) => item.type === "function_call_output" && typeof item.output === "string",
+            )
+            .map((item) => item.output as string);
+        });
+      // list_spaces and read_space succeeded cleanly without write pause interference.
+      assert.ok(pausedOutputs.some((out) => out.includes("User manual edit")));
+    } finally {
+      await server.agent.stop();
+      await db.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("all reliability errors provide plain-language Chinese userMessage free of internal jargon and map cleanly over HTTP", async () => {
+    const errors = [
+      new SpecRevisionConflictError("t-1", 1, 2),
+      new StaleRunError("t-1", "r-1", 1, 2, "tool_write"),
+      new TaskCancelledError("t-1", "cancelled"),
+      new ResourceLockContendedError({ resourceType: "space", resourceId: "s-1" }, "r-other"),
+      new FencingTokenRejectedError({ resourceType: "space", resourceId: "s-1" }, 1, 2),
+      new ResourceVersionConflictError("space", "s-1", 1, 2, "user"),
+      new ResourceVersionConflictError("space", "s-1", 1, 2, "agent"),
+      new OperationFrozenError("op:v1:1", "uncertain"),
+      new BudgetInsufficientError({
+        rootTaskId: "t-1",
+        dimension: "tokens",
+        requested: 500,
+        available: 100,
+      }),
+      new BudgetDeadlineExceededError("t-1", "2027-01-01T00:00:00.000Z"),
+      new WritePausedError("maintenance", "space.create"),
+    ];
+
+    const forbiddenJargon = /\b(fencing|cas|uncertain|specrevision|idempotency|lease)\b/i;
+    for (const err of errors) {
+      assert.ok(err.userMessage.trim().length > 0, `${err.name} must have non-empty userMessage`);
+      assert.equal(
+        forbiddenJargon.test(err.userMessage),
+        false,
+        `${err.name}.userMessage must not contain internal jargon: "${err.userMessage}"`,
+      );
+      assert.ok(
+        /[\u4e00-\u9fff]/.test(err.userMessage),
+        `${err.name}.userMessage should be Chinese`,
+      );
+      assert.ok(err.code.length > 0);
+      assert.equal(typeof err.getDiagnosticDetails(), "object");
+    }
+
+    // Verify specific expected plain-language user messages.
+    assert.ok(new OperationFrozenError("op:1", "uncertain").userMessage.includes("避免重复操作"));
+    assert.ok(
+      new ResourceVersionConflictError("space", "s-1", 1, 2, "user").userMessage.includes(
+        "不会覆盖你的改动",
+      ),
+    );
+    assert.ok(new WritePausedError().userMessage.includes("暂停自动写入操作"));
+
+    // Verify HTTP error mapping returns userMessage in `error` while retaining `code` & `details`.
+    const dir = await mkdtemp(join(tmpdir(), "openfuse-error-map-"));
+    const db = await createStore();
+    const server = await createApp(db, makeTestConfig(dir));
+    try {
+      const authHeaders = await createAuthHeaders(server.app);
+      const task = await server.agent.createTask("local-user", {
+        title: "HTTP Error Map",
+        prompt: "Initial",
+        reliabilityMode: "strict",
+      });
+      await server.agent.reviseTaskSpec("local-user", task.id, {
+        expectedSpecRevision: 1,
+        prompt: "Revised v2",
+      });
+
+      const conflictRes = await server.app.request(`/api/agent/tasks/${task.id}/revise`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ expectedSpecRevision: 1, prompt: "Stale edit" }),
+      });
+      assert.equal(conflictRes.status, 409);
+      const conflictJson = (await conflictRes.json()) as {
+        error: string;
+        code: string;
+        details: { expectedRevision: number; actualRevision: number; technicalMessage: string };
+      };
+      assert.equal(conflictJson.code, "SPEC_REVISION_CONFLICT");
+      assert.equal(forbiddenJargon.test(conflictJson.error), false);
+      assert.ok(/[\u4e00-\u9fff]/.test(conflictJson.error));
+      assert.equal(conflictJson.details.expectedRevision, 1);
+      assert.equal(conflictJson.details.actualRevision, 2);
+      assert.ok(conflictJson.details.technicalMessage.includes("expected v1"));
     } finally {
       await server.agent.stop();
       await db.close();
