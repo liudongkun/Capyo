@@ -6,7 +6,13 @@ import type {
 } from "../../../../packages/domain/src/reliability.ts";
 import type { Store } from "../db.ts";
 import { backgroundFailure } from "../log.ts";
-import { StaleRunError, TaskCancelledError } from "./reliability/errors.ts";
+import { type BudgetLedgerService, classifyTaskError } from "./reliability/budget.ts";
+import {
+  BudgetDeadlineExceededError,
+  BudgetInsufficientError,
+  StaleRunError,
+  TaskCancelledError,
+} from "./reliability/errors.ts";
 import type { OperationLedgerService } from "./reliability/operations.ts";
 import { SpecCancelService } from "./reliability/spec-cancel.ts";
 
@@ -54,6 +60,7 @@ export class TaskWorker {
   private inFlight = new Set<string>();
   private readonly specCancel: SpecCancelService;
   private readonly operations?: OperationLedgerService;
+  private readonly budget?: BudgetLedgerService;
   lastTickAt?: string;
 
   constructor(
@@ -66,12 +73,14 @@ export class TaskWorker {
       idlePollMs?: number;
       specCancel?: SpecCancelService;
       operations?: OperationLedgerService;
+      budget?: BudgetLedgerService;
       autoReconcileUncertain?: boolean;
       settled?: (owner: string, task: AgentTask) => Promise<void>;
     } = {},
   ) {
     this.specCancel = options.specCancel ?? new SpecCancelService(db, { now: options.now });
     this.operations = options.operations;
+    this.budget = options.budget;
   }
 
   private get pollMs() {
@@ -365,6 +374,44 @@ export class TaskWorker {
       const startedAt = new Date(nowMs).toISOString();
       const leaseUntil = new Date(nowMs + leaseMs).toISOString();
 
+      let acquiredBudgetSlot = false;
+      if (current.reliabilityMode === "strict" && this.budget) {
+        try {
+          if (current.status !== "running") {
+            const slot = await this.budget.acquireRunSlot(owner, rootTaskId, tx);
+            acquiredBudgetSlot = slot !== null;
+          } else {
+            const existingBudget = await this.budget.getRootBudget(owner, rootTaskId, tx);
+            if (existingBudget?.deadlineAt && nowMs >= Date.parse(existingBudget.deadlineAt)) {
+              throw new BudgetDeadlineExceededError(rootTaskId, existingBudget.deadlineAt);
+            }
+          }
+        } catch (budgetErr) {
+          if (
+            budgetErr instanceof BudgetInsufficientError &&
+            budgetErr.details.dimension === "concurrency"
+          ) {
+            return null;
+          }
+          if (budgetErr instanceof BudgetDeadlineExceededError) {
+            await tx.put(owner, "tasks", {
+              ...current,
+              status: "failed",
+              error: budgetErr.message,
+              leaseId: null,
+              leaseUntil: null,
+              updatedAt: startedAt,
+            });
+            await tx.rawQuery(
+              `UPDATE task_tree_nodes SET status = 'failed', updated_at = $3::timestamptz WHERE owner = $1 AND task_id = $2`,
+              [owner, current.id, startedAt],
+            );
+            return null;
+          }
+          throw budgetErr;
+        }
+      }
+
       const updated: AgentTask = {
         ...current,
         status: "running",
@@ -396,12 +443,21 @@ export class TaskWorker {
         VALUES ($1, $2, $3, $4, $5, $6, $7, 'running', $8::timestamptz)`,
         [owner, runId, updated.id, rootTaskId, leaseFence, appliedRevision, claimKind, startedAt],
       );
-      return { task: updated, runId, leaseFence, appliedRevision, claimKind, startedAt };
+      return {
+        task: updated,
+        runId,
+        leaseFence,
+        appliedRevision,
+        claimKind,
+        startedAt,
+        acquiredBudgetSlot,
+      };
     });
     if (!claimed) return;
 
     let task = claimed.task;
-    const { runId, leaseFence, appliedRevision, claimKind, startedAt } = claimed;
+    const { runId, leaseFence, appliedRevision, claimKind, startedAt, acquiredBudgetSlot } =
+      claimed;
     const leaseId = runId;
     const controller = new AbortController();
     this.active.set(task.id, controller);
@@ -633,31 +689,28 @@ export class TaskWorker {
             { status: "interrupted", finishedAt },
           );
         }
-      } else {
-        const detail = error instanceof Error ? error.message : "Task execution failed";
-        await event("error", "Task needs attention", detail).catch((eventError) =>
-          backgroundFailure("record task error", eventError),
-        );
+      } else if (error instanceof BudgetInsufficientError && task.reliabilityMode === "strict") {
+        const question = `Task budget is insufficient (${error.details.dimension}: requested ${error.details.requested}, available ${error.details.available}). Increase budget or confirm how to proceed.`;
         await this.db.compareAndSwap(
           owner,
           "tasks",
           taskId,
           { leaseId, status: "running" },
           {
-            status: "failed",
-            error: detail,
+            status: "waiting_input",
+            question,
             leaseId: null,
             leaseUntil: null,
             updatedAt: finishedAt,
           },
         );
         await this.db.rawQuery(
-          `UPDATE task_tree_nodes SET status = 'failed', updated_at = $3::timestamptz WHERE owner = $1 AND task_id = $2`,
+          `UPDATE task_tree_nodes SET status = 'waiting_input', updated_at = $3::timestamptz WHERE owner = $1 AND task_id = $2`,
           [owner, taskId, finishedAt],
         );
         await this.db.rawQuery(
           `UPDATE task_runs
-           SET status = 'failed', finished_at = $3::timestamptz
+           SET status = 'succeeded', finished_at = $3::timestamptz
            WHERE owner = $1 AND run_id = $2`,
           [owner, runId, finishedAt],
         );
@@ -666,17 +719,151 @@ export class TaskWorker {
           "runs",
           runId,
           { status: "running" },
-          { status: "failed", finishedAt },
+          { status: "waiting_input", finishedAt },
         );
+      } else {
+        const detail = error instanceof Error ? error.message : "Task execution failed";
+        const errorCategory =
+          task.reliabilityMode === "strict" && this.budget ? classifyTaskError(error) : null;
+        if (errorCategory === "transient_read" && this.budget) {
+          const decision = await this.budget.evaluateTransientRetry(owner, task);
+          if (decision.retry && decision.nextRunAt) {
+            await event(
+              "error",
+              `Transient failure; retry #${decision.failureCount} scheduled`,
+              detail,
+            ).catch((eventError) => backgroundFailure("record transient retry", eventError));
+            await this.db.compareAndSwap(
+              owner,
+              "tasks",
+              taskId,
+              { leaseId, status: "running" },
+              {
+                status: "retry_wait",
+                nextRunAt: decision.nextRunAt,
+                failureCount: decision.failureCount,
+                error: detail,
+                leaseId: null,
+                leaseUntil: null,
+                updatedAt: finishedAt,
+              },
+            );
+            await this.db.rawQuery(
+              `UPDATE task_tree_nodes SET status = 'retry_wait', updated_at = $3::timestamptz WHERE owner = $1 AND task_id = $2`,
+              [owner, taskId, finishedAt],
+            );
+            await this.db.rawQuery(
+              `UPDATE task_runs
+               SET status = 'failed', finished_at = $3::timestamptz
+               WHERE owner = $1 AND run_id = $2`,
+              [owner, runId, finishedAt],
+            );
+            await this.db.compareAndSwap(
+              owner,
+              "runs",
+              runId,
+              { status: "running" },
+              { status: "failed", finishedAt },
+            );
+          } else {
+            const finalDetail = decision.reason ? `${detail} (${decision.reason})` : detail;
+            await event("error", "Task needs attention", finalDetail).catch((eventError) =>
+              backgroundFailure("record task error", eventError),
+            );
+            await this.db.compareAndSwap(
+              owner,
+              "tasks",
+              taskId,
+              { leaseId, status: "running" },
+              {
+                status: "failed",
+                failureCount: decision.failureCount,
+                error: finalDetail,
+                leaseId: null,
+                leaseUntil: null,
+                updatedAt: finishedAt,
+              },
+            );
+            await this.db.rawQuery(
+              `UPDATE task_tree_nodes SET status = 'failed', updated_at = $3::timestamptz WHERE owner = $1 AND task_id = $2`,
+              [owner, taskId, finishedAt],
+            );
+            await this.db.rawQuery(
+              `UPDATE task_runs
+               SET status = 'failed', finished_at = $3::timestamptz
+               WHERE owner = $1 AND run_id = $2`,
+              [owner, runId, finishedAt],
+            );
+            await this.db.compareAndSwap(
+              owner,
+              "runs",
+              runId,
+              { status: "running" },
+              { status: "failed", finishedAt },
+            );
+          }
+        } else {
+          await event("error", "Task needs attention", detail).catch((eventError) =>
+            backgroundFailure("record task error", eventError),
+          );
+          await this.db.compareAndSwap(
+            owner,
+            "tasks",
+            taskId,
+            { leaseId, status: "running" },
+            {
+              status: "failed",
+              ...(task.reliabilityMode === "strict"
+                ? { failureCount: (task.failureCount ?? 0) + 1 }
+                : {}),
+              error: detail,
+              leaseId: null,
+              leaseUntil: null,
+              updatedAt: finishedAt,
+            },
+          );
+          await this.db.rawQuery(
+            `UPDATE task_tree_nodes SET status = 'failed', updated_at = $3::timestamptz WHERE owner = $1 AND task_id = $2`,
+            [owner, taskId, finishedAt],
+          );
+          await this.db.rawQuery(
+            `UPDATE task_runs
+             SET status = 'failed', finished_at = $3::timestamptz
+             WHERE owner = $1 AND run_id = $2`,
+            [owner, runId, finishedAt],
+          );
+          await this.db.compareAndSwap(
+            owner,
+            "runs",
+            runId,
+            { status: "running" },
+            { status: "failed", finishedAt },
+          );
+        }
       }
     } finally {
       clearInterval(heartbeat);
       this.active.delete(taskId);
+      if (acquiredBudgetSlot && this.budget) {
+        await this.budget
+          .releaseRunSlot(owner, task.rootTaskId ?? taskId)
+          .catch((error) => backgroundFailure("release budget run slot", error));
+      }
     }
 
-    if (!isolatedStale) {
-      const settled = await this.db.get<AgentTask>(owner, "tasks", taskId);
-      if (settled && this.options.settled) await this.options.settled(owner, settled);
+    const settled = await this.db.get<AgentTask>(owner, "tasks", taskId);
+    if (
+      settled &&
+      this.budget &&
+      settled.reliabilityMode === "strict" &&
+      ["succeeded", "failed", "cancelled"].includes(settled.status)
+    ) {
+      await this.budget
+        .releaseTaskAllocation(owner, taskId)
+        .catch((error) => backgroundFailure("release task budget allocation", error));
+    }
+    if (!isolatedStale && settled && this.options.settled) {
+      await this.options.settled(owner, settled);
     }
   }
 }

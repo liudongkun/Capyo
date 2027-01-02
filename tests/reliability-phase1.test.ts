@@ -12,11 +12,17 @@ import {
   PHASE1_RELIABILITY_TABLES,
 } from "../apps/server/src/db-schema.ts";
 import {
+  BudgetLedgerService,
+  classifyTaskError,
+  computeRetryBackoffMs,
+} from "../apps/server/src/engine/reliability/budget.ts";
+import {
   ReliabilityBreakerService,
   resolveNewTaskReliabilityMode,
   resolveReliabilityMode,
 } from "../apps/server/src/engine/reliability/control.ts";
 import {
+  BudgetInsufficientError,
   FencingTokenRejectedError,
   OperationFrozenError,
   ResourceLockContendedError,
@@ -1528,6 +1534,427 @@ describe("Phase 1C: cross-process locks, fencing tokens, resource versions, and 
       assert.equal(rec.intent.status, "confirmed_applied");
       assert.equal(rec.intent.resourceId, "space-recovered-77");
       assert.equal((await server.agent.getTask(owner, taskExpired.id)).status, "queued");
+    } finally {
+      await server.agent.stop();
+      await db.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Phase 1D: tree-wide atomic budget ledger, overrun settlement, and transient retry backoff (R4)", () => {
+  test("R4: concurrent 600+600 reservation under 800 limit approves at most one, duplicate settle accounts once, and doc/05 10k slice allocation prevents double-counting", async () => {
+    const db = await createStore();
+    try {
+      let fakeNow = Date.parse("2027-01-02T14:00:00.000Z");
+      const specCancel = new SpecCancelService(db, { now: () => fakeNow });
+      const budget = new BudgetLedgerService(db, specCancel, { now: () => fakeNow });
+      const owner = "local-user";
+
+      // 1. Balance 800, two child tasks concurrently request 600 tokens -> strictly 1 approved, 1 rejected.
+      await budget.initRootBudget(owner, "root-r4-race", {
+        tokenLimit: 800,
+        deadlineAt: new Date(fakeNow + 10_000).toISOString(),
+      });
+
+      const [resA, resB] = await Promise.allSettled([
+        budget.reserve(owner, {
+          rootTaskId: "root-r4-race",
+          taskId: "child-a",
+          runId: "run-a",
+          callId: "llm-1",
+          entryKind: "llm_call",
+          tokens: 600,
+        }),
+        budget.reserve(owner, {
+          rootTaskId: "root-r4-race",
+          taskId: "child-b",
+          runId: "run-b",
+          callId: "llm-1",
+          entryKind: "llm_call",
+          tokens: 600,
+        }),
+      ]);
+
+      const fulfilled = [resA, resB].filter((r) => r.status === "fulfilled");
+      const rejected = [resA, resB].filter((r) => r.status === "rejected");
+      assert.equal(fulfilled.length, 1);
+      assert.equal(rejected.length, 1);
+      assert.ok(
+        rejected[0].status === "rejected" && rejected[0].reason instanceof BudgetInsufficientError,
+      );
+
+      const winner = fulfilled[0].status === "fulfilled" ? fulfilled[0].value : null;
+      assert.ok(winner);
+
+      // 2. Winner settles 500 tokens twice on the same (runId, callId) -> strictly recorded once!
+      const settle1 = await budget.settle(owner, {
+        runId: winner.entry.runId,
+        callId: winner.entry.callId,
+        actualTokens: 500,
+        actualCostMicros: 0,
+      });
+      assert.equal(settle1.alreadySettled, false);
+      assert.equal(settle1.budget.tokensSpent, 500);
+      assert.equal(settle1.budget.tokensReserved, 0);
+
+      const settle2 = await budget.settle(owner, {
+        runId: winner.entry.runId,
+        callId: winner.entry.callId,
+        actualTokens: 500,
+        actualCostMicros: 0,
+      });
+      assert.equal(settle2.alreadySettled, true);
+      assert.equal(settle2.budget.tokensSpent, 500);
+      assert.equal(settle2.budget.tokensReserved, 0);
+
+      // Remaining 300 tokens are accurately available.
+      const snapAfterRace = await budget.getRootBudget(owner, "root-r4-race");
+      assert.equal(
+        (snapAfterRace?.tokenLimit ?? 0) -
+          (snapAfterRace?.tokensSpent ?? 0) -
+          (snapAfterRace?.tokensReserved ?? 0),
+        300,
+      );
+
+      // 3. Exact doc/05 anti-double-counting example: 10,000 total split into 3000 + 3000 + 2500 + 1500.
+      await budget.initRootBudget(owner, "root-10k", { tokenLimit: 10_000, maxDepth: 2 });
+      await budget.allocateChildSlice(owner, {
+        rootTaskId: "root-10k",
+        taskId: "alpha",
+        parentTaskId: "root-10k",
+        depth: 1,
+        tokens: 3_000,
+      });
+      await budget.allocateChildSlice(owner, {
+        rootTaskId: "root-10k",
+        taskId: "beta",
+        parentTaskId: "root-10k",
+        depth: 1,
+        tokens: 3_000,
+      });
+      await budget.allocateChildSlice(owner, {
+        rootTaskId: "root-10k",
+        taskId: "board",
+        parentTaskId: "root-10k",
+        depth: 1,
+        tokens: 2_500,
+      });
+      const afterSlices = await budget.allocateChildSlice(owner, {
+        rootTaskId: "root-10k",
+        taskId: "root-10k",
+        parentTaskId: null,
+        depth: 0,
+        tokens: 1_500,
+      });
+      assert.equal(afterSlices.budget.tokensReserved, 10_000);
+      assert.equal(afterSlices.budget.tokensSpent, 0);
+
+      // Alpha reserves 2,500 out of its 3,000 slice -> root.tokensReserved MUST stay 10,000 (no double-count).
+      const alphaRes = await budget.reserve(owner, {
+        rootTaskId: "root-10k",
+        taskId: "alpha",
+        runId: "run-alpha",
+        callId: "call-1",
+        entryKind: "llm_call",
+        tokens: 2_500,
+      });
+      assert.equal(alphaRes.entry.fromSliceTokens, 2_500);
+      assert.equal(alphaRes.budget.tokensReserved, 10_000);
+
+      // Alpha actually uses 2,200 -> root.tokensSpent=2,200, root.tokensReserved=7,800.
+      const alphaSettle = await budget.settle(owner, {
+        runId: "run-alpha",
+        callId: "call-1",
+        actualTokens: 2_200,
+        actualCostMicros: 0,
+      });
+      assert.equal(alphaSettle.budget.tokensSpent, 2_200);
+      assert.equal(alphaSettle.budget.tokensReserved, 7_800);
+
+      // Alpha completes and releases its unused 800 back to the root pool!
+      const released = await budget.releaseTaskAllocation(owner, "alpha");
+      assert.equal(released.releasedTokens, 800);
+      assert.equal(released.budget?.tokensSpent, 2_200);
+      assert.equal(released.budget?.tokensReserved, 7_000);
+      // Root pool now has 10,000 - 2,200 - 7,000 = 800 available for retry/review/rework.
+      assert.equal(
+        (released.budget?.tokenLimit ?? 0) -
+          (released.budget?.tokensSpent ?? 0) -
+          (released.budget?.tokensReserved ?? 0),
+        800,
+      );
+
+      // 4. Overrun safe settlement (actual > reserved) + pending_receipt holds reservation + pricing table.
+      budget.setModelPrice("custom/test-model", {
+        inputMicrosPerMillion: 50_000_000,
+        outputMicrosPerMillion: 100_000_000,
+      });
+      assert.equal(budget.estimateCostMicros("custom/test-model", 500, 250), 50_000);
+      // Unknown model defaults to 0 micro-USD.
+      assert.equal(budget.estimateCostMicros("local/unknown-model", 10_000, 5_000), 0);
+
+      await budget.initRootBudget(owner, "root-overrun", {
+        tokenLimit: 1_000,
+        costMicrosLimit: 50_000,
+      });
+      await budget.reserve(owner, {
+        rootTaskId: "root-overrun",
+        taskId: "root-overrun",
+        runId: "run-ov",
+        callId: "c1",
+        entryKind: "llm_call",
+        tokens: 1_000,
+        costMicros: 50_000,
+      });
+      // Provider real bill exceeds estimate by 80 tokens & 4,000 micro-USD -> settles safely without CHECK failure.
+      const ovSettled = await budget.settle(owner, {
+        runId: "run-ov",
+        callId: "c1",
+        actualTokens: 1_080,
+        actualCostMicros: 54_000,
+      });
+      assert.equal(ovSettled.budget.tokensSpent, 1_080);
+      assert.equal(ovSettled.budget.tokensReserved, 0);
+      assert.equal(ovSettled.budget.tokensOverrun, 80);
+      assert.equal(ovSettled.budget.costMicrosSpent, 54_000);
+      assert.equal(ovSettled.budget.costMicrosOverrun, 4_000);
+
+      // Further reservation after overrun MUST still be rejected!
+      await assert.rejects(
+        () =>
+          budget.reserve(owner, {
+            rootTaskId: "root-overrun",
+            taskId: "root-overrun",
+            runId: "run-ov",
+            callId: "c2",
+            entryKind: "llm_call",
+            tokens: 10,
+          }),
+        BudgetInsufficientError,
+      );
+
+      // 5. pending_receipt locks reservation even when releaseTaskAllocation is called!
+      await budget.initRootBudget(owner, "root-pending", { tokenLimit: 1_000 });
+      await budget.allocateChildSlice(owner, {
+        rootTaskId: "root-pending",
+        taskId: "child-pending",
+        parentTaskId: "root-pending",
+        depth: 1,
+        tokens: 1_000,
+      });
+      await budget.reserve(owner, {
+        rootTaskId: "root-pending",
+        taskId: "child-pending",
+        runId: "run-p",
+        callId: "call-lost",
+        entryKind: "llm_call",
+        tokens: 600,
+      });
+      const pendingEntry = await budget.markReceiptPending(owner, "run-p", "call-lost");
+      assert.equal(pendingEntry.status, "pending_receipt");
+      const relPending = await budget.releaseTaskAllocation(owner, "child-pending");
+      // Only the unused 400 is freed; the 600 pending_receipt stays locked in root.tokensReserved!
+      assert.equal(relPending.releasedTokens, 400);
+      assert.equal(relPending.budget?.tokensReserved, 600);
+
+      // 6. allowShrink shrinks to available when >= minUsableTokens, rejects when < minUsableTokens.
+      await budget.initRootBudget(owner, "root-shrink", { tokenLimit: 400 });
+      const shrunk = await budget.reserve(owner, {
+        rootTaskId: "root-shrink",
+        taskId: "root-shrink",
+        runId: "run-s",
+        callId: "c1",
+        entryKind: "llm_call",
+        tokens: 600,
+        allowShrink: true,
+        minUsableTokens: 256,
+      });
+      assert.equal(shrunk.shrunk, true);
+      assert.equal(shrunk.reservedTokens, 400);
+
+      await budget.initRootBudget(owner, "root-too-small", { tokenLimit: 200 });
+      await assert.rejects(
+        () =>
+          budget.reserve(owner, {
+            rootTaskId: "root-too-small",
+            taskId: "root-too-small",
+            runId: "run-s2",
+            callId: "c1",
+            entryKind: "llm_call",
+            tokens: 600,
+            allowShrink: true,
+            minUsableTokens: 256,
+          }),
+        BudgetInsufficientError,
+      );
+
+      // Keep fakeNow referenced for deadline tests below.
+      fakeNow += 1;
+    } finally {
+      await db.close();
+    }
+  });
+
+  test("R4: transient read failures schedule exponential backoff bounded by maxRetries/deadline/budget while permanent errors and budget exhaustion never retry verbatim", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "openfuse-r4-retry-"));
+    const db = await createStore();
+    const server = await createApp(db, makeTestConfig(dir));
+    const owner = "local-user";
+
+    try {
+      let fakeNow = Date.parse("2027-01-02T15:00:00.000Z");
+      const specCancel = new SpecCancelService(db, { now: () => fakeNow });
+      const budget = new BudgetLedgerService(db, specCancel, {
+        now: () => fakeNow,
+        defaultMaxRetries: 2,
+      });
+
+      // Verify fault classification and deterministic monotonic backoff.
+      assert.equal(
+        classifyTaskError(Object.assign(new Error("503 Service Unavailable"), { status: 503 })),
+        "transient_read",
+      );
+      assert.equal(
+        classifyTaskError(Object.assign(new Error("403 Forbidden"), { status: 403 })),
+        "permanent_spec_or_auth",
+      );
+      assert.equal(
+        classifyTaskError(Object.assign(new Error("lost"), { outcomeUnknown: true })),
+        "write_uncertain",
+      );
+      const b1 = computeRetryBackoffMs(1, {
+        baseMs: 1_000,
+        maxBackoffMs: 10_000,
+        jitterSeed: "t1",
+      });
+      const b2 = computeRetryBackoffMs(2, {
+        baseMs: 1_000,
+        maxBackoffMs: 10_000,
+        jitterSeed: "t1",
+      });
+      assert.ok(b1 >= 1_000 && b1 <= 1_250);
+      assert.ok(b2 >= 2_000 && b2 <= 2_500);
+
+      // Create 3 strict tasks:
+      // (a) transient 503 task with maxRetries=2 and deadline=now+10_000
+      // (b) permanent 403 task (must fail immediately with 0 retries)
+      // (c) budget-insufficient task (must pause into waiting_input)
+      const transientTask = await server.agent.createTask(owner, {
+        title: "Transient reader",
+        prompt: "Read flaky endpoint",
+        reliabilityMode: "strict",
+        input: {
+          maxRetries: 2,
+          retryBaseMs: 1_000,
+          budget: {
+            tokenLimit: 1_000,
+            maxDepth: 1,
+            maxNodes: 2,
+            maxConcurrency: 2,
+            deadlineAt: new Date(fakeNow + 10_000).toISOString(),
+          },
+        },
+      });
+      const permanentTask = await server.agent.createTask(owner, {
+        title: "Forbidden reader",
+        prompt: "Access denied resource",
+        reliabilityMode: "strict",
+      });
+      const pausedBudgetTask = await server.agent.createTask(owner, {
+        title: "Low budget task",
+        prompt: "Needs more tokens",
+        reliabilityMode: "strict",
+        input: { budget: { tokenLimit: 100 } },
+      });
+
+      // Verify depth & maxNodes limits on createTask!
+      const okChild = await server.agent.createTask(owner, {
+        title: "Child 1",
+        prompt: "Within maxNodes=2",
+        input: { parentTaskId: transientTask.id },
+      });
+      // Pause child so it doesn't interfere with tick counts.
+      await server.agent.control(owner, okChild.id, "pause");
+      // Second child exceeds maxNodes=2 -> rejected atomically!
+      await assert.rejects(
+        () =>
+          server.agent.createTask(owner, {
+            title: "Child 2 overflow",
+            prompt: "Exceeds maxNodes",
+            input: { parentTaskId: transientTask.id },
+          }),
+        (err: unknown) =>
+          err instanceof BudgetInsufficientError && err.details.dimension === "nodes",
+      );
+
+      let transientAttempts = 0;
+      let permanentAttempts = 0;
+      const worker = new TaskWorker(
+        db,
+        async (_o, task) => {
+          if (task.id === transientTask.id) {
+            transientAttempts++;
+            throw Object.assign(new Error("503 Service Unavailable"), { status: 503 });
+          }
+          if (task.id === permanentTask.id) {
+            permanentAttempts++;
+            throw Object.assign(new Error("403 Forbidden"), { status: 403 });
+          }
+          if (task.id === pausedBudgetTask.id) {
+            throw new BudgetInsufficientError({
+              rootTaskId: task.id,
+              dimension: "tokens",
+              requested: 600,
+              available: 100,
+            });
+          }
+          return { status: "succeeded" };
+        },
+        { now: () => fakeNow, specCancel, budget },
+      );
+
+      // Tick 1: transient -> retry_wait (#1), permanent -> failed (0 retries), low-budget -> waiting_input!
+      await worker.tick();
+      assert.equal(transientAttempts, 1);
+      assert.equal(permanentAttempts, 1);
+
+      const permAfter = await server.agent.getTask(owner, permanentTask.id);
+      assert.equal(permAfter.status, "failed");
+      assert.equal(permAfter.retryCount, 0);
+
+      const pausedAfter = await server.agent.getTask(owner, pausedBudgetTask.id);
+      assert.equal(pausedAfter.status, "waiting_input");
+      assert.ok(pausedAfter.question?.includes("budget"));
+
+      const trans1 = await server.agent.getTask(owner, transientTask.id);
+      assert.equal(trans1.status, "retry_wait");
+      assert.equal(trans1.failureCount, 1);
+      assert.ok(trans1.nextRunAt && Date.parse(trans1.nextRunAt) > fakeNow);
+
+      // Before backoff expires -> must NOT run yet.
+      await worker.tick();
+      assert.equal(transientAttempts, 1);
+
+      // Advance clock past retry #1 nextRunAt -> runs attempt #2 -> retry_wait (#2).
+      fakeNow = Date.parse(trans1.nextRunAt ?? "") + 1;
+      await worker.tick();
+      assert.equal(transientAttempts, 2);
+      const trans2 = await server.agent.getTask(owner, transientTask.id);
+      assert.equal(trans2.status, "retry_wait");
+      assert.equal(trans2.failureCount, 2);
+      assert.equal(trans2.retryCount, 1);
+
+      // Advance clock past retry #2 nextRunAt -> attempt #3 exceeds maxRetries=2 -> transitions to `failed`!
+      fakeNow = Date.parse(trans2.nextRunAt ?? "") + 1;
+      await worker.tick();
+      assert.equal(transientAttempts, 3);
+      const trans3 = await server.agent.getTask(owner, transientTask.id);
+      assert.equal(trans3.status, "failed");
+      assert.equal(trans3.failureCount, 3);
+      assert.ok(trans3.error?.includes("retry limit exceeded"));
+      // Active run slot must be released back to 0.
+      assert.equal((await budget.getRootBudget(owner, transientTask.id))?.activeRuns, 0);
     } finally {
       await server.agent.stop();
       await db.close();

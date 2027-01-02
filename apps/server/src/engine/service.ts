@@ -24,7 +24,10 @@ import type {
   ProposalInput,
   ReliabilityMode,
 } from "../../../../packages/domain/src/index.ts";
-import { reviseTaskSpecInputSchema } from "../../../../packages/domain/src/reliability.ts";
+import {
+  budgetLimitSpecSchema,
+  reviseTaskSpecInputSchema,
+} from "../../../../packages/domain/src/reliability.ts";
 import type { ActionService } from "../actions.ts";
 import type { BrowserService } from "../browser.ts";
 import { ComputerService } from "../computer.ts";
@@ -66,6 +69,7 @@ import {
   pageLines,
   withoutRelativeTimes,
 } from "./page-diff.ts";
+import { BudgetLedgerService } from "./reliability/budget.ts";
 import {
   ReliabilityBreakerService,
   resolveNewTaskReliabilityMode,
@@ -105,6 +109,7 @@ export class AgentService {
   readonly specCancel: SpecCancelService;
   readonly locks: ResourceLockService;
   readonly operations: OperationLedgerService;
+  readonly budget: BudgetLedgerService;
   private maintenance?: ReturnType<typeof setInterval>;
   private refreshing = false;
   constructor(
@@ -138,6 +143,9 @@ export class AgentService {
     this.operations = new OperationLedgerService(db, this.breaker, this.specCancel, {
       execLeaseMs: config.operationExecLeaseMs,
     });
+    this.budget = new BudgetLedgerService(db, this.specCancel, {
+      defaultMaxRetries: config.budgetDefaultMaxRetries,
+    });
     this.operations.reconcilers.register(new SpaceOperationReconciler(db));
     this.operations.reconcilers.register(
       new ActionOperationReconciler(db, (owner, proposal) => workspace.reconcile(owner, proposal)),
@@ -147,6 +155,7 @@ export class AgentService {
       idlePollMs: config.taskWorkerIdleMs,
       specCancel: this.specCancel,
       operations: this.operations,
+      budget: this.budget,
       settled: (owner, task) => this.publishOutcome(owner, task),
     });
   }
@@ -463,6 +472,30 @@ export class AgentService {
         reliabilityMode: current.reliabilityMode ?? reliabilityMode,
         tx,
       });
+      if (inserted && (current.reliabilityMode ?? reliabilityMode) === "strict") {
+        if (!parentTaskId && input.input.budget && typeof input.input.budget === "object") {
+          const budgetSpec = budgetLimitSpecSchema.parse(input.input.budget);
+          await this.budget.initRootBudget(owner, current.id, budgetSpec, tx);
+        } else if (parentTaskId) {
+          await this.budget.registerChildNode(owner, rootTaskId, nodeDepth, tx);
+        }
+        if (input.input.budgetAllocation && typeof input.input.budgetAllocation === "object") {
+          const alloc = input.input.budgetAllocation as Record<string, unknown>;
+          await this.budget.allocateChildSlice(
+            owner,
+            {
+              rootTaskId,
+              taskId: current.id,
+              parentTaskId: parentTaskId ?? null,
+              depth: nodeDepth,
+              tokens: typeof alloc.tokens === "number" ? alloc.tokens : undefined,
+              costMicros: typeof alloc.costMicros === "number" ? alloc.costMicros : undefined,
+              toolCalls: typeof alloc.toolCalls === "number" ? alloc.toolCalls : undefined,
+            },
+            tx,
+          );
+        }
+      }
       return current;
     });
     if (saved.status === "queued") this.worker.wake();

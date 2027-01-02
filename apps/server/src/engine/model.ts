@@ -22,7 +22,12 @@ import {
   subagentRolePrompt,
 } from "./loop/subagents.ts";
 import type { ForkPointer, ForkSnapshot } from "./loop/types.ts";
-import { StaleRunError, TaskCancelledError } from "./reliability/errors.ts";
+import {
+  BudgetDeadlineExceededError,
+  BudgetInsufficientError,
+  StaleRunError,
+  TaskCancelledError,
+} from "./reliability/errors.ts";
 import type { AgentService } from "./service.ts";
 import { tanstackAgent } from "./tanstack-agent.ts";
 import { formatTurnTimestamp } from "./temporal.ts";
@@ -90,6 +95,11 @@ export async function executeModelTask(
   let outcome: Partial<AgentTask> | undefined;
   let fatalBoundaryError: StaleRunError | TaskCancelledError | LostLeaseError | undefined;
   let abortAgentRun: (() => void) | undefined;
+  const rootTaskId = task.rootTaskId ?? task.id;
+  const hasStrictBudget =
+    task.reliabilityMode === "strict" &&
+    Boolean(await service.budget.getRootBudget(owner, rootTaskId));
+  let toolCallSeq = 0;
   const captureAndRethrowBoundary = (error: unknown): never => {
     if (isFatalBoundaryError(error)) {
       fatalBoundaryError = error;
@@ -140,6 +150,32 @@ export async function executeModelTask(
             captureAndRethrowBoundary(error);
           }
           await ctx.event("step", description);
+          let toolBudgetCallId: string | null = null;
+          if (hasStrictBudget) {
+            toolBudgetCallId = `tool:${name}:${++toolCallSeq}`;
+            try {
+              await service.budget.reserve(owner, {
+                rootTaskId,
+                taskId: task.id,
+                runId: ctx.runId,
+                callId: toolBudgetCallId,
+                entryKind: "tool_call",
+                toolCalls: 1,
+              });
+            } catch (budgetErr) {
+              if (budgetErr instanceof BudgetInsufficientError) {
+                outcome = {
+                  status: "waiting_input",
+                  question: `Tool call budget reached (${budgetErr.details.dimension}: requested ${budgetErr.details.requested}, available ${budgetErr.details.available}). Reply to approve more budget or finish.`,
+                };
+                return { paused: true, error: budgetErr.message };
+              }
+              if (budgetErr instanceof BudgetDeadlineExceededError) {
+                throw budgetErr;
+              }
+              throw budgetErr;
+            }
+          }
           try {
             return await execute(parameters.parse(args));
           } catch (error) {
@@ -153,6 +189,18 @@ export async function executeModelTask(
             const message = error instanceof Error ? error.message : "Tool failed";
             await ctx.event("error", `${name} failed`, message);
             return { error: message };
+          } finally {
+            if (toolBudgetCallId) {
+              await service.budget
+                .settle(owner, {
+                  runId: ctx.runId,
+                  callId: toolBudgetCallId,
+                  actualTokens: 0,
+                  actualCostMicros: 0,
+                  actualToolCalls: 1,
+                })
+                .catch(() => undefined);
+            }
           }
         }),
     });
@@ -601,6 +649,45 @@ export async function executeModelTask(
     context: [],
     forwardedProps: {},
   };
+  let llmBudgetCallId: string | null = null;
+  if (hasStrictBudget) {
+    const estInputTokens = Math.max(
+      1,
+      Math.ceil((staticWorkerPrompt.length + userContentParts.join("\n").length) / 4),
+    );
+    const requestedOutputTokens =
+      typeof task.input.maxOutputTokens === "number" && task.input.maxOutputTokens > 0
+        ? Math.floor(task.input.maxOutputTokens)
+        : 1024;
+    const requestedTokens = estInputTokens + requestedOutputTokens;
+    const requestedCostMicros = service.budget.estimateCostMicros(
+      llmTarget.modelSpec,
+      estInputTokens,
+      requestedOutputTokens,
+    );
+    llmBudgetCallId = `llm:${ctx.runId}:1`;
+    try {
+      await service.budget.reserve(owner, {
+        rootTaskId,
+        taskId: task.id,
+        runId: ctx.runId,
+        callId: llmBudgetCallId,
+        entryKind: "llm_call",
+        tokens: requestedTokens,
+        costMicros: requestedCostMicros,
+        allowShrink: true,
+        minUsableTokens: estInputTokens + 64,
+      });
+    } catch (budgetErr) {
+      if (budgetErr instanceof BudgetInsufficientError) {
+        return {
+          status: "waiting_input",
+          question: `Task budget is insufficient for the next model call (${budgetErr.details.dimension}: requested ${budgetErr.details.requested}, available ${budgetErr.details.available}). Reply to approve additional budget or wrap up.`,
+        };
+      }
+      throw budgetErr;
+    }
+  }
   let text = "";
   let runError: string | undefined;
   let lastUsage: Record<string, unknown> | undefined;
@@ -649,6 +736,11 @@ export async function executeModelTask(
       });
     });
   } catch (error) {
+    if (llmBudgetCallId) {
+      await service.budget
+        .markReceiptPending(owner, ctx.runId, llmBudgetCallId)
+        .catch(() => undefined);
+    }
     if (fatalBoundaryError) throw fatalBoundaryError;
     throw error;
   }
@@ -669,6 +761,26 @@ export async function executeModelTask(
     Number.isFinite(providerCompletion) && providerCompletion > 0
       ? providerCompletion
       : Math.max(0, Math.round(text.length / 4));
+  if (llmBudgetCallId) {
+    if (runError && !lastUsage) {
+      await service.budget
+        .markReceiptPending(owner, ctx.runId, llmBudgetCallId)
+        .catch(() => undefined);
+    } else {
+      await service.budget
+        .settle(owner, {
+          runId: ctx.runId,
+          callId: llmBudgetCallId,
+          actualTokens: estPrompt + estCompletion,
+          actualCostMicros: service.budget.estimateCostMicros(
+            llmTarget.modelSpec,
+            estPrompt,
+            estCompletion,
+          ),
+        })
+        .catch(() => undefined);
+    }
+  }
   void service.userLlm
     .recordUsage(owner, {
       promptTokens: estPrompt,
