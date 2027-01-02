@@ -22,7 +22,9 @@ import type {
   BrowserSession,
   Mail,
   ProposalInput,
+  ReliabilityMode,
 } from "../../../../packages/domain/src/index.ts";
+import { reviseTaskSpecInputSchema } from "../../../../packages/domain/src/reliability.ts";
 import type { ActionService } from "../actions.ts";
 import type { BrowserService } from "../browser.ts";
 import { ComputerService } from "../computer.ts";
@@ -64,6 +66,13 @@ import {
   pageLines,
   withoutRelativeTimes,
 } from "./page-diff.ts";
+import {
+  ReliabilityBreakerService,
+  resolveNewTaskReliabilityMode,
+  resolveReliabilityMode,
+} from "./reliability/control.ts";
+import { TaskCancelledError } from "./reliability/errors.ts";
+import { SpecCancelService } from "./reliability/spec-cancel.ts";
 import { tanstackAgent } from "./tanstack-agent.ts";
 import { LostLeaseError, type TaskContext, TaskWorker } from "./worker.ts";
 
@@ -86,6 +95,8 @@ export class AgentService {
   readonly persona: PersonaService;
   readonly threads: ThreadService;
   readonly userLlm: UserLlmService;
+  readonly breaker: ReliabilityBreakerService;
+  readonly specCancel: SpecCancelService;
   private maintenance?: ReturnType<typeof setInterval>;
   private refreshing = false;
   constructor(
@@ -111,9 +122,12 @@ export class AgentService {
     this.wiki = new WikiService(db, config, (owner) => this.userLlm.resolveForOwner(owner));
     this.persona = new PersonaService(db, config);
     this.threads = new ThreadService(db);
+    this.breaker = new ReliabilityBreakerService(db, config);
+    this.specCancel = new SpecCancelService(db);
     this.worker = new TaskWorker(db, (owner, task, context) => this.execute(owner, task, context), {
       pollMs: config.taskWorkerPollMs,
       idlePollMs: config.taskWorkerIdleMs,
+      specCancel: this.specCancel,
       settled: (owner, task) => this.publishOutcome(owner, task),
     });
   }
@@ -332,6 +346,53 @@ export class AgentService {
                       "Use connected tools",
                       "Return a result",
                     ];
+    const parentTaskId =
+      typeof input.input.parentTaskId === "string" && input.input.parentTaskId.trim().length > 0
+        ? input.input.parentTaskId.trim()
+        : undefined;
+    const parentTask = parentTaskId
+      ? await this.db.get<AgentTask>(owner, "tasks", parentTaskId)
+      : null;
+    if (parentTaskId) {
+      await this.specCancel.assertNotCancelled(owner, parentTaskId);
+    }
+    const parentNode = parentTaskId
+      ? await this.specCancel.getTaskTreeNode(owner, parentTaskId)
+      : null;
+    const requestedReliabilityMode: ReliabilityMode | undefined =
+      input.reliabilityMode ??
+      (input.input.reliabilityMode === "strict" || input.input.reliabilityMode === "legacy"
+        ? input.input.reliabilityMode
+        : undefined);
+    const parentReliabilityMode = parentTask
+      ? resolveReliabilityMode(this.config, parentTask)
+      : parentNode?.reliabilityMode;
+    const reliabilityMode = resolveNewTaskReliabilityMode(
+      this.config,
+      requestedReliabilityMode,
+      parentReliabilityMode,
+    );
+    const rootTaskId =
+      (typeof input.input.rootTaskId === "string" && input.input.rootTaskId.trim().length > 0
+        ? input.input.rootTaskId.trim()
+        : undefined) ??
+      parentNode?.rootTaskId ??
+      parentTask?.rootTaskId ??
+      parentTaskId ??
+      id;
+    const nodeDepth = parentNode
+      ? parentNode.depth + 1
+      : parentTaskId
+        ? typeof input.input.parentDepth === "number"
+          ? input.input.parentDepth + 1
+          : 1
+        : 0;
+    const parentSpecRevision =
+      typeof input.input.parentSpecRevision === "number"
+        ? input.input.parentSpecRevision
+        : parentTask
+          ? (parentTask.specRevision ?? 1)
+          : undefined;
     const task: AgentTask = {
       id,
       title: input.title ?? input.prompt.slice(0, 90),
@@ -345,6 +406,7 @@ export class AgentService {
       input: {
         ...input.input,
         ...(input.brief ? { brief: input.brief } : {}),
+        ...(parentSpecRevision !== undefined ? { parentSpecRevision } : {}),
       },
       state: {
         connectionId: (await this.workspace.connection(owner))?.id ?? null,
@@ -356,13 +418,34 @@ export class AgentService {
       runCount: 0,
       resumeCount: 0,
       retryCount: 0,
+      specRevision: 1,
+      leaseFence: 0,
+      rootTaskId,
+      ...(parentTaskId ? { parentTaskId } : {}),
+      cancelRequestedAt: null,
+      failureCount: 0,
+      reworkCount: 0,
+      reliabilityMode,
       leaseId: null,
       leaseUntil: null,
       artifactIds: [],
     };
     await this.ensure(owner);
-    await this.db.insertIfAbsent(owner, "tasks", task);
-    const saved = (await this.db.get<AgentTask>(owner, "tasks", id)) ?? task;
+    const saved = await this.db.transactionWithRetry(async (tx) => {
+      if (parentTaskId) {
+        await this.specCancel.assertNotCancelled(owner, parentTaskId, tx);
+      }
+      const inserted = await tx.insertIfAbsent(owner, "tasks", task);
+      const current = inserted ?? (await tx.get<AgentTask>(owner, "tasks", id)) ?? task;
+      await this.specCancel.registerTaskNode(owner, current, {
+        rootTaskId,
+        parentTaskId: parentTaskId ?? null,
+        depth: nodeDepth,
+        reliabilityMode: current.reliabilityMode ?? reliabilityMode,
+        tx,
+      });
+      return current;
+    });
     if (saved.status === "queued") this.worker.wake();
     return saved;
   }
@@ -394,10 +477,80 @@ export class AgentService {
     this.worker.wake();
     return (await this.db.get<AgentTask>(owner, "tasks", task.id)) ?? task;
   }
+  async reviseTaskSpec(owner: string, id: string, raw: unknown) {
+    const parsed = reviseTaskSpecInputSchema.parse(raw);
+    const result = await this.specCancel.reviseTaskSpec(owner, id, parsed);
+    for (const affectedId of result.affectedTaskIds) {
+      this.worker.abort(affectedId);
+    }
+    for (const cancelledId of result.cancelledTaskIds) {
+      const child = await this.db.get<AgentTask>(owner, "tasks", cancelledId);
+      if (child?.actionId) {
+        const proposal = await this.db.get<ActionProposal>(owner, "actions", child.actionId);
+        if (proposal?.status === "awaiting_review") {
+          await this.actions
+            .decide(owner, proposal.id, proposal.hash, "deny")
+            .catch(() => undefined);
+        }
+      }
+    }
+    if (result.task.status === "queued") this.worker.wake();
+    return result;
+  }
+
+  async cancelTask(
+    owner: string,
+    id: string,
+    options: { requestedBy?: string; reason?: string } = {},
+  ) {
+    const result = await this.specCancel.requestCancellation(owner, id, options);
+    for (const affectedId of result.affectedTaskIds) {
+      this.worker.abort(affectedId);
+      const node = await this.db.get<AgentTask>(owner, "tasks", affectedId);
+      if (!node) continue;
+      if (node.kind === "monitor" && node.input.monitorId) {
+        await this.db.compareAndSwap(
+          owner,
+          "monitors",
+          String(node.input.monitorId),
+          {},
+          { status: "stopped", nextCheckAt: date() },
+        );
+      }
+      if (node.actionId) {
+        const proposal = await this.db.get<ActionProposal>(owner, "actions", node.actionId);
+        if (proposal?.status === "awaiting_review") {
+          await this.actions.decide(owner, proposal.id, proposal.hash, "deny");
+        }
+      }
+      await this.db.put(owner, "run-events", {
+        id: randomUUID(),
+        taskId: affectedId,
+        kind: "status",
+        date: date(),
+        title: `Task ${node.status}`,
+        detail: options.reason ?? "Changed by you",
+      });
+    }
+    return result;
+  }
+
+  async getTaskReliability(owner: string, id: string) {
+    return this.specCancel.getTaskReliabilitySnapshot(owner, id, this.breaker);
+  }
+
   async control(owner: string, id: string, action: "pause" | "resume" | "cancel" | "retry") {
     const task = await this.getTask(owner, id);
-    if (action === "cancel" && task.status === "succeeded")
-      throw new AppError("This task is already complete", 409);
+    if (action === "cancel") {
+      const cancelled = await this.cancelTask(owner, id, {
+        requestedBy: "user",
+        reason: "Stopped by you.",
+      });
+      return cancelled.task;
+    }
+    if (action === "resume" || action === "retry") {
+      await this.specCancel.assertNotCancelled(owner, id);
+    }
     if (action === "retry" && task.status !== "failed")
       throw new AppError("Only failed tasks can be retried", 409);
     if (action === "resume" && task.status !== "paused")
@@ -417,14 +570,7 @@ export class AgentService {
       });
       return resumed;
     }
-    const status =
-      action === "cancel"
-        ? "cancelled"
-        : action === "pause"
-          ? "paused"
-          : task.actionId
-            ? "waiting_approval"
-            : "queued";
+    const status = action === "pause" ? "paused" : task.actionId ? "waiting_approval" : "queued";
     if (action === "retry" && task.actionId) {
       const a = await this.db.get<ActionProposal>(owner, "actions", task.actionId);
       if (a && a.status !== "succeeded")
@@ -445,26 +591,34 @@ export class AgentService {
       : Object.hasOwn(task.state, "pendingClaimKind")
         ? cleanState
         : undefined;
-    const updated = await this.db.compareAndSwap<AgentTask>(
-      owner,
-      "tasks",
-      id,
-      { status: task.status, leaseId: task.leaseId ?? null },
-      {
-        status,
-        leaseId: null,
-        leaseUntil: null,
-        error: null,
-        updatedAt: date(),
-        ...(nextState ? { state: nextState } : {}),
-        result:
-          action === "cancel"
-            ? "Stopped by you."
-            : action === "pause"
-              ? "Paused. Resume when you're ready."
-              : "",
-      },
-    );
+    const updated = await this.db.transactionWithRetry(async (tx) => {
+      if (action === "resume" || action === "retry") {
+        const intent = await this.specCancel.getCancelIntent(owner, id, tx);
+        if (intent) throw new TaskCancelledError(id, intent.reason);
+      }
+      const next = await tx.compareAndSwap<AgentTask>(
+        owner,
+        "tasks",
+        id,
+        { status: task.status, leaseId: task.leaseId ?? null },
+        {
+          status,
+          leaseId: null,
+          leaseUntil: null,
+          error: null,
+          updatedAt: date(),
+          ...(nextState ? { state: nextState } : {}),
+          result: action === "pause" ? "Paused. Resume when you're ready." : "",
+        },
+      );
+      if (next) {
+        await tx.rawQuery(
+          `UPDATE task_tree_nodes SET status = $3, updated_at = $4::timestamptz WHERE owner = $1 AND task_id = $2`,
+          [owner, id, status, date()],
+        );
+      }
+      return next;
+    });
     if (!updated) throw new AppError("Task changed; refresh and try again", 409);
     this.worker.abort(id);
     if (task.kind === "monitor")
@@ -474,17 +628,12 @@ export class AgentService {
         String(task.input.monitorId),
         {},
         {
-          status: action === "cancel" ? "stopped" : action === "pause" ? "paused" : "active",
+          status: action === "pause" ? "paused" : "active",
           nextCheckAt: date(),
           // Clearing the error fences out a failure reconcile that read the task before this.
           ...(action === "resume" || action === "retry" ? { error: null } : {}),
         },
       );
-    if (action === "cancel" && task.actionId) {
-      const proposal = await this.db.get<ActionProposal>(owner, "actions", task.actionId);
-      if (proposal?.status === "awaiting_review")
-        await this.actions.decide(owner, proposal.id, proposal.hash, "deny");
-    }
     await this.db.put(owner, "run-events", {
       id: randomUUID(),
       taskId: id,
@@ -502,6 +651,7 @@ export class AgentService {
     answer: string,
     fields?: Record<string, string | boolean>,
   ) {
+    await this.specCancel.assertNotCancelled(owner, id);
     const task = await this.getTask(owner, id);
     if (task.status !== "waiting_input")
       throw new AppError("This task is not waiting for input", 409);
@@ -511,25 +661,37 @@ export class AgentService {
       ...taskAnswers(task.state),
       { ...(task.question ? { question: task.question } : {}), answer },
     ];
-    const next = await this.db.compareAndSwap<AgentTask>(
-      owner,
-      "tasks",
-      id,
-      { status: "waiting_input" },
-      {
-        status: "queued",
-        question: null,
-        input: { ...task.input, ...(fields ? { fields } : {}) },
-        state: { ...state, answers, pendingClaimKind: "resume" },
-        updatedAt: date(),
-      },
-    );
+    const next = await this.db.transactionWithRetry(async (tx) => {
+      const intent = await this.specCancel.getCancelIntent(owner, id, tx);
+      if (intent) throw new TaskCancelledError(id, intent.reason);
+      const updated = await tx.compareAndSwap<AgentTask>(
+        owner,
+        "tasks",
+        id,
+        { status: "waiting_input" },
+        {
+          status: "queued",
+          question: null,
+          input: { ...task.input, ...(fields ? { fields } : {}) },
+          state: { ...state, answers, pendingClaimKind: "resume" },
+          updatedAt: date(),
+        },
+      );
+      if (updated) {
+        await tx.rawQuery(
+          `UPDATE task_tree_nodes SET status = 'queued', updated_at = $3::timestamptz WHERE owner = $1 AND task_id = $2`,
+          [owner, id, date()],
+        );
+      }
+      return updated;
+    });
     if (!next) throw new AppError("Task changed; refresh and try again", 409);
     this.worker.wake();
     return next;
   }
   /** Answer a `waiting_input` question, or attach steering guidance to a `paused` task and resume it. */
   async steerTask(owner: string, id: string, message: string) {
+    await this.specCancel.assertNotCancelled(owner, id);
     const task = await this.getTask(owner, id);
     if (task.status === "waiting_input") {
       return this.answer(owner, id, message);
@@ -541,17 +703,28 @@ export class AgentService {
         { question: "Parent steering instruction", answer: message },
       ];
       const hasRun = (task.runCount ?? task.attempts) > 0;
-      const next = await this.db.compareAndSwap<AgentTask>(
-        owner,
-        "tasks",
-        id,
-        { status: "paused" },
-        {
-          status: "queued",
-          state: { ...state, answers, ...(hasRun ? { pendingClaimKind: "resume" } : {}) },
-          updatedAt: date(),
-        },
-      );
+      const next = await this.db.transactionWithRetry(async (tx) => {
+        const intent = await this.specCancel.getCancelIntent(owner, id, tx);
+        if (intent) throw new TaskCancelledError(id, intent.reason);
+        const updated = await tx.compareAndSwap<AgentTask>(
+          owner,
+          "tasks",
+          id,
+          { status: "paused" },
+          {
+            status: "queued",
+            state: { ...state, answers, ...(hasRun ? { pendingClaimKind: "resume" } : {}) },
+            updatedAt: date(),
+          },
+        );
+        if (updated) {
+          await tx.rawQuery(
+            `UPDATE task_tree_nodes SET status = 'queued', updated_at = $3::timestamptz WHERE owner = $1 AND task_id = $2`,
+            [owner, id, date()],
+          );
+        }
+        return updated;
+      });
       if (!next) throw new AppError("Task changed; refresh and try again", 409);
       this.worker.wake();
       return next;
@@ -1156,7 +1329,7 @@ export class AgentService {
     return executeModelTask(this, owner, task, context);
   }
   async finish(task: AgentTask, context: TaskContext, result: string) {
-    await context.guard();
+    await context.assertFresh("handoff");
     await context.event("result", "Work completed", result);
     return {
       status: "succeeded" as const,
@@ -1164,8 +1337,20 @@ export class AgentService {
       plan: task.plan.map((s) => ({ ...s, status: "succeeded" as const })),
     };
   }
-  private async publishOutcome(owner: string, saved: AgentTask) {
+  async publishOutcome(owner: string, saved: AgentTask) {
     const task = await this.getTask(owner, saved.id);
+    const deliveryCheck = await this.specCancel.verifyDeliveryBoundary(owner, saved, task);
+    if (!deliveryCheck.allow) {
+      await this.db.put(owner, "run-events", {
+        id: randomUUID(),
+        taskId: task.id,
+        date: date(),
+        kind: "status",
+        title: "Stale delivery blocked",
+        detail: deliveryCheck.reason ?? "Blocked by delivery spec/cancel gate",
+      });
+      return;
+    }
     if (task.status === "succeeded") {
       await this.notify(
         owner,

@@ -3,6 +3,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
+import { createApp } from "../apps/server/src/app.ts";
+import type { Config } from "../apps/server/src/config.ts";
 import { createStore } from "../apps/server/src/db.ts";
 import {
   applySchemaMigrations,
@@ -14,7 +16,51 @@ import {
   resolveNewTaskReliabilityMode,
   resolveReliabilityMode,
 } from "../apps/server/src/engine/reliability/control.ts";
-import { WritePausedError } from "../apps/server/src/engine/reliability/errors.ts";
+import {
+  SpecRevisionConflictError,
+  StaleRunError,
+  TaskCancelledError,
+  WritePausedError,
+} from "../apps/server/src/engine/reliability/errors.ts";
+import { TaskWorker } from "../apps/server/src/engine/worker.ts";
+import type { AgentTask } from "../packages/domain/src/agent.ts";
+import type { TaskReliabilitySnapshot } from "../packages/domain/src/reliability.ts";
+import { modelFixture } from "./helpers/model.ts";
+
+async function createAuthHeaders(app: {
+  request: (path: string, init?: RequestInit) => Response | Promise<Response>;
+}): Promise<Record<string, string>> {
+  const session = await app.request("/api/session", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: "{}",
+  });
+  assert.equal(session.status, 200);
+  const { token } = (await session.json()) as { token: string };
+  return {
+    authorization: `Bearer ${token}`,
+    "content-type": "application/json",
+  };
+}
+
+function makeTestConfig(dataDir: string, overrides: Partial<Config> = {}): Config {
+  return {
+    mode: "sample",
+    port: 8787,
+    host: "127.0.0.1",
+    publicUrl: "http://localhost:8787",
+    dataDir,
+    agentBackend: "sample",
+    googleRedirectUri: "http://localhost:8787/api/google/callback",
+    allowedOrigins: [],
+    reliabilityMode: "opt_in",
+    reliabilityWritePause: false,
+    resourceLockTtlMs: 30_000,
+    operationExecLeaseMs: 60_000,
+    budgetDefaultMaxRetries: 3,
+    ...overrides,
+  };
+}
 
 describe("Phase 1A: transaction engine, schema migrations, and breaker controls", () => {
   test("schema migrations are idempotent and create all 12 tables, sequence, and budget overrun CHECK constraints", async () => {
@@ -282,6 +328,541 @@ describe("Phase 1A: transaction engine, schema migrations, and breaker controls"
         await db.close();
       }
     } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Phase 1B: spec revision gates, stale run isolation, and cancel intent propagation (R1)", () => {
+  test("R1: revising parent spec to remove Company Beta isolates stale run across all 3 boundaries and excludes Beta from final board", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "openfuse-r1-"));
+    const db = await createStore();
+    const server = await createApp(db, makeTestConfig(dir));
+    const owner = "local-user";
+    let releaseBeta: (() => void) | undefined;
+    let worker: TaskWorker | undefined;
+
+    try {
+      const parent = await server.agent.createTask(owner, {
+        title: "Research Alpha and Beta companies",
+        prompt: "Research Alpha and Beta and build a comparison space.",
+        reliabilityMode: "strict",
+        input: { targets: ["Alpha", "Beta"] },
+      });
+      assert.equal(parent.specRevision, 1);
+      assert.equal(parent.reliabilityMode, "strict");
+      assert.equal(parent.rootTaskId, parent.id);
+
+      const childAlpha = await server.agent.createTask(owner, {
+        title: "Research Alpha",
+        prompt: "Gather verified facts for Company Alpha.",
+        input: {
+          parentTaskId: parent.id,
+          parentSpecRevision: 1,
+          profile: "researcher",
+          company: "Alpha",
+        },
+      });
+      const childBeta = await server.agent.createTask(owner, {
+        title: "Research Beta",
+        prompt: "Gather verified facts for Company Beta.",
+        input: {
+          parentTaskId: parent.id,
+          parentSpecRevision: 1,
+          profile: "researcher",
+          company: "Beta",
+        },
+      });
+      assert.equal(childAlpha.rootTaskId, parent.id);
+      assert.equal(childAlpha.parentTaskId, parent.id);
+      assert.equal(childAlpha.reliabilityMode, "strict");
+      assert.equal(childBeta.rootTaskId, parent.id);
+      assert.equal(childBeta.reliabilityMode, "strict");
+
+      // Synchronization barriers to deterministically pause Beta mid-research.
+      let betaCheckpointReached!: () => void;
+      const betaReady = new Promise<void>((resolve) => {
+        betaCheckpointReached = resolve;
+      });
+      const betaGate = new Promise<void>((resolve) => {
+        releaseBeta = resolve;
+      });
+
+      const boundaryErrors: Record<string, string> = {};
+      let betaRunId = "";
+      let betaBoardWriteAttempts = 0;
+
+      worker = new TaskWorker(
+        db,
+        async (_taskOwner, task, ctx) => {
+          if (task.id === childAlpha.id) {
+            await ctx.checkpoint({
+              evidence: [
+                {
+                  id: "ev-alpha-1",
+                  kind: "web",
+                  title: "Alpha Q4 filing",
+                  excerpt: "Alpha revenue grew 28% YoY.",
+                  url: "https://example.test/alpha",
+                },
+              ],
+            });
+            return { status: "succeeded", result: "Alpha verified: revenue +28% YoY." };
+          }
+          if (task.id === childBeta.id) {
+            betaRunId = ctx.runId;
+            // Collect initial evidence under v1 and checkpoint BEFORE revision occurs.
+            await ctx.checkpoint({
+              evidence: [
+                {
+                  id: "ev-beta-1",
+                  kind: "web",
+                  title: "Beta draft note",
+                  excerpt: "Beta preliminary report under v1.",
+                  url: "https://example.test/beta",
+                },
+              ],
+            });
+            betaCheckpointReached();
+            await betaGate;
+
+            // Now Beta's old run attempts all 3 boundaries: tool_write, checkpoint, handoff.
+            try {
+              await ctx.assertFresh("tool_write");
+              betaBoardWriteAttempts++;
+            } catch (err) {
+              boundaryErrors.tool_write = err instanceof StaleRunError ? err.code : String(err);
+            }
+
+            try {
+              await ctx.checkpoint({ result: "Beta stale checkpoint overwrite" });
+            } catch (err) {
+              boundaryErrors.checkpoint = err instanceof StaleRunError ? err.code : String(err);
+            }
+
+            try {
+              await ctx.assertFresh("handoff");
+            } catch (err) {
+              boundaryErrors.handoff = err instanceof StaleRunError ? err.code : String(err);
+              // Re-throw StaleRunError so TaskWorker isolates the stale run cleanly.
+              throw err;
+            }
+            return { status: "succeeded", result: "Beta should never succeed" };
+          }
+          // Parent waits while children run.
+          return { status: "waiting_children" };
+        },
+        {
+          specCancel: server.agent.specCancel,
+          settled: (taskOwner, settledTask) => server.agent.publishOutcome(taskOwner, settledTask),
+        },
+      );
+
+      // Start tick: parent -> waiting_children, Alpha -> succeeded, Beta -> paused at barrier.
+      const tickPromise = worker.tick();
+      await betaReady;
+
+      // 2. Revise parent spec via HTTP API to v2: keep Alpha only, remove Beta.
+      const authHeaders = await createAuthHeaders(server.app);
+      const reviseRes = await server.app.request(`/api/agent/tasks/${parent.id}/revise`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          expectedSpecRevision: 1,
+          prompt: "Research Alpha only and build Alpha space.",
+          removedTargets: ["Beta"],
+          removedChildTaskIds: [childBeta.id],
+          reason: "User narrowed scope to Alpha only",
+        }),
+      });
+      assert.equal(reviseRes.status, 200);
+      const revisedPayload = (await reviseRes.json()) as {
+        task: AgentTask;
+        revision: { revision: number; diff: { removedTargets: string[] } };
+        cancelledTaskIds: string[];
+      };
+      assert.equal(revisedPayload.task.specRevision, 2);
+      assert.equal(revisedPayload.revision.revision, 2);
+      assert.deepEqual(revisedPayload.revision.diff.removedTargets, ["Beta"]);
+      assert.ok(revisedPayload.cancelledTaskIds.includes(childBeta.id));
+
+      // 3. Release Beta's stale v1 run and let the worker settle.
+      releaseBeta?.();
+      await tickPromise;
+
+      // All 3 execution boundaries rejected Beta's stale run with STALE_RUN.
+      assert.equal(betaBoardWriteAttempts, 0);
+      assert.equal(boundaryErrors.tool_write, "STALE_RUN");
+      assert.equal(boundaryErrors.checkpoint, "STALE_RUN");
+      assert.equal(boundaryErrors.handoff, "STALE_RUN");
+
+      // 4. Delivery boundary check: even if a stale succeeded snapshot of Beta reaches publishOutcome,
+      // it is blocked and never emits a success notification or handoff card.
+      await server.agent.publishOutcome(owner, {
+        ...childBeta,
+        status: "succeeded",
+        specRevision: 1,
+        result: "Beta leaked report",
+      });
+
+      const betaFinal = await server.agent.getTask(owner, childBeta.id);
+      assert.equal(betaFinal.status, "cancelled");
+      assert.notEqual(betaFinal.status, "succeeded");
+      // Stale evidence is retained for audit and explicitly tagged `stale: true`.
+      assert.equal(betaFinal.evidence.length, 1);
+      assert.equal(betaFinal.evidence[0].id, "ev-beta-1");
+      assert.equal(betaFinal.evidence[0].stale, true);
+      assert.equal(betaFinal.evidence[0].appliedRevision, 1);
+
+      // Inspect reliability API for Beta and Parent.
+      const betaRelRes = await server.app.request(`/api/agent/tasks/${childBeta.id}/reliability`, {
+        headers: authHeaders,
+      });
+      assert.equal(betaRelRes.status, 200);
+      const betaRel = (await betaRelRes.json()) as TaskReliabilitySnapshot;
+      assert.equal(betaRel.cancelIntent?.status, "completed");
+      assert.ok(betaRel.cancelIntent?.reason.includes("Spec revised to v2"));
+      const staleRun = betaRel.runs.find((r) => r.runId === betaRunId);
+      assert.equal(staleRun?.status, "stale");
+      assert.equal(staleRun?.appliedRevision, 1);
+      assert.ok(staleRun?.staleReason);
+
+      const parentRelRes = await server.app.request(`/api/agent/tasks/${parent.id}/reliability`, {
+        headers: authHeaders,
+      });
+      assert.equal(parentRelRes.status, 200);
+      const parentRel = (await parentRelRes.json()) as TaskReliabilitySnapshot;
+      assert.equal(parentRel.specRevision, 2);
+      assert.equal(parentRel.specRevisions.length, 2);
+      assert.equal(parentRel.descendants.length, 2);
+
+      // 5. Build the final v2 board using only active non-stale children of parent v2 -> Beta must not appear.
+      const activeChildren = (
+        await Promise.all(parentRel.descendants.map((d) => server.agent.getTask(owner, d.taskId)))
+      ).filter(
+        (t) =>
+          t.status === "succeeded" &&
+          t.state.removedByParentRevision === undefined &&
+          t.evidence.some((e) => !e.stale),
+      );
+      assert.deepEqual(
+        activeChildren.map((t) => t.id),
+        [childAlpha.id],
+      );
+
+      const board = await server.agent.spaces.create(
+        owner,
+        {
+          title: "Company Research Board v2",
+          description: "Verified research board for revised scope",
+          html: `<html><body>${activeChildren.map((c) => `<section>${c.result}</section>`).join("")}</body></html>`,
+        },
+        `board:${parent.id}:v2`,
+      );
+      assert.ok(board.html.includes("Alpha verified"));
+      assert.equal(board.html.includes("Beta"), false);
+
+      // Verify notifications & main chat handoffs contain zero Beta success deliveries.
+      const notifications = await db.list<{ taskId?: string; body: string }>(
+        owner,
+        "notifications",
+      );
+      assert.equal(
+        notifications.some((n) => n.taskId === childBeta.id && n.body.includes("Beta")),
+        false,
+      );
+
+      // Verify write-pause HTTP endpoint works cleanly.
+      const pauseRes = await server.app.request("/api/agent/reliability/write-pause", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ pauseNewWrites: true, reason: "Drill" }),
+      });
+      assert.equal(pauseRes.status, 200);
+      const pauseJson = (await pauseRes.json()) as { pauseNewWrites: boolean; reason: string };
+      assert.equal(pauseJson.pauseNewWrites, true);
+      assert.equal(pauseJson.reason, "Drill");
+    } finally {
+      releaseBeta?.();
+      await worker?.stop();
+      await server.agent.stop();
+      await db.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("cancel intent has highest priority over resume/retry/answer/steer/schedule and converges cancelling -> cancelled with observed_effects", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "openfuse-cancel-priority-"));
+    const db = await createStore();
+    const server = await createApp(db, makeTestConfig(dir));
+    const owner = "local-user";
+
+    try {
+      const parent = await server.agent.createTask(owner, {
+        title: "Parent workflow",
+        prompt: "Coordinate child writes",
+        reliabilityMode: "strict",
+      });
+      const child = await server.agent.createTask(owner, {
+        title: "Child writer",
+        prompt: "Write board",
+        input: { parentTaskId: parent.id, parentSpecRevision: 1 },
+      });
+
+      // Seed an in-flight executing operation_intent on the child so cancellation must enter `cancelling`.
+      const opKey = `op:v1:${parent.id}:${child.id}:space.create:board-1`;
+      await db.rawQuery(
+        `INSERT INTO operation_intents (
+          owner, operation_key, task_id, root_task_id, spec_revision,
+          resource_type, resource_id, operation_kind, payload_hash,
+          idempotency_token, status, attempt_count
+        )
+        VALUES ($1, $2, $3, $4, 1, 'space', 'space-pending', 'space.create', 'hash-1', 'idem-1', 'executing', 1)`,
+        [owner, opKey, child.id, parent.id],
+      );
+
+      // Cancel parent -> propagates to child; both must stay in `cancelling` while write is in-flight.
+      const cancelRes = await server.agent.cancelTask(owner, parent.id, {
+        requestedBy: "user",
+        reason: "User aborted workflow",
+      });
+      assert.equal(cancelRes.task.status, "cancelling");
+      assert.equal(cancelRes.cancelIntent.status, "reconciling");
+      assert.ok(cancelRes.affectedTaskIds.includes(parent.id));
+      assert.ok(cancelRes.affectedTaskIds.includes(child.id));
+
+      const cancellingChild = await server.agent.getTask(owner, child.id);
+      assert.equal(cancellingChild.status, "cancelling");
+      assert.ok((cancellingChild.leaseFence ?? 0) >= 1);
+
+      // While cancel intent is active/reconciling, EVERY revival pathway must be rejected:
+      // 1) control("resume")
+      await assert.rejects(
+        () => server.agent.control(owner, parent.id, "resume"),
+        TaskCancelledError,
+      );
+      // 2) control("retry")
+      await assert.rejects(
+        () => server.agent.control(owner, parent.id, "retry"),
+        TaskCancelledError,
+      );
+      // 3) answer()
+      await assert.rejects(
+        () => server.agent.answer(owner, parent.id, "continue please"),
+        TaskCancelledError,
+      );
+      // 4) steerTask()
+      await assert.rejects(
+        () => server.agent.steerTask(owner, parent.id, "keep going"),
+        TaskCancelledError,
+      );
+      // 5) spawning a new child under a cancelling parent
+      await assert.rejects(
+        () =>
+          server.agent.createTask(owner, {
+            title: "Late child",
+            prompt: "Should be blocked",
+            input: { parentTaskId: parent.id },
+          }),
+        TaskCancelledError,
+      );
+
+      // 6) Scheduled / retry_wait wakeup must be rejected transactionally by TaskWorker!
+      await db.compareAndSwap(
+        owner,
+        "tasks",
+        child.id,
+        {},
+        { status: "scheduled", nextRunAt: "2020-01-01T00:00:00.000Z" },
+      );
+      let handlerCalls = 0;
+      const worker = new TaskWorker(
+        db,
+        async () => {
+          handlerCalls++;
+          return { status: "succeeded" };
+        },
+        { specCancel: server.agent.specCancel },
+      );
+      await worker.tick();
+      assert.equal(handlerCalls, 0);
+      assert.equal((await server.agent.getTask(owner, child.id)).status, "cancelling");
+
+      // Now the in-flight write finishes with a late receipt (`confirmed_applied`).
+      await db.rawQuery(
+        `UPDATE operation_intents
+         SET status = 'confirmed_applied',
+             resource_id = 'space-created-99',
+             external_receipt = $3::jsonb,
+             updated_at = now()
+         WHERE owner = $1 AND operation_key = $2`,
+        [owner, opKey, JSON.stringify({ spaceId: "space-created-99", revision: 1 })],
+      );
+
+      // Next worker maintenance tick reconciles cancelling tasks without executing handlers.
+      await worker.tick();
+      assert.equal(handlerCalls, 0);
+
+      const finalChild = await server.agent.getTask(owner, child.id);
+      const finalParent = await server.agent.getTask(owner, parent.id);
+      assert.equal(finalChild.status, "cancelled");
+      assert.equal(finalParent.status, "cancelled");
+
+      const childIntent = await server.agent.specCancel.getCancelIntent(owner, child.id);
+      const parentIntent = await server.agent.specCancel.getCancelIntent(owner, parent.id);
+      assert.equal(childIntent?.status, "completed");
+      assert.equal(parentIntent?.status, "completed");
+      assert.equal(childIntent?.observedEffects.length, 1);
+      assert.equal(childIntent?.observedEffects[0].resourceId, "space-created-99");
+      assert.deepEqual(childIntent?.observedEffects[0].receipt, {
+        spaceId: "space-created-99",
+        revision: 1,
+      });
+      // Parent also retains the subtree's observed effect for audit transparency.
+      assert.equal(parentIntent?.observedEffects.length, 1);
+      assert.equal(parentIntent?.observedEffects[0].resourceId, "space-created-99");
+    } finally {
+      await server.agent.stop();
+      await db.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("reviseTaskSpec enforces CAS on expectedSpecRevision and rejects stale concurrent revisions with 409", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "openfuse-revise-cas-"));
+    const db = await createStore();
+    const server = await createApp(db, makeTestConfig(dir));
+    const owner = "local-user";
+
+    try {
+      const task = await server.agent.createTask(owner, {
+        title: "CAS revision target",
+        prompt: "Initial prompt v1",
+        reliabilityMode: "strict",
+      });
+
+      const first = await server.agent.reviseTaskSpec(owner, task.id, {
+        expectedSpecRevision: 1,
+        prompt: "Updated prompt v2",
+        reason: "First edit",
+      });
+      assert.equal(first.task.specRevision, 2);
+
+      // Direct service call with stale expectedSpecRevision=1 throws SpecRevisionConflictError (409).
+      await assert.rejects(
+        () =>
+          server.agent.reviseTaskSpec(owner, task.id, {
+            expectedSpecRevision: 1,
+            prompt: "Stale concurrent edit",
+          }),
+        (err: unknown) =>
+          err instanceof SpecRevisionConflictError &&
+          err.status === 409 &&
+          err.expectedRevision === 1 &&
+          err.actualRevision === 2,
+      );
+
+      // HTTP endpoint also returns 409 on stale revision.
+      const authHeaders = await createAuthHeaders(server.app);
+      const res = await server.app.request(`/api/agent/tasks/${task.id}/revise`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          expectedSpecRevision: 1,
+          prompt: "Another stale edit",
+        }),
+      });
+      assert.equal(res.status, 409);
+
+      const revisions = await server.agent.specCancel.listSpecRevisions(owner, task.id);
+      assert.equal(revisions.length, 2);
+      assert.equal(revisions[1].prompt, "Updated prompt v2");
+    } finally {
+      await server.agent.stop();
+      await db.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("executeModelTask enforces ctx.assertFresh before write tools and isolates stale model run", async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "openfuse-model-stale-"));
+    const db = await createStore();
+    let onModelRequest: (() => Promise<void>) | undefined;
+    await modelFixture(t, async (index) => {
+      if (index === 0 && onModelRequest) await onModelRequest();
+      if (index === 0) {
+        return {
+          name: "create_space",
+          arguments: {
+            title: "Stale Beta Board",
+            description: "Should never be created",
+            html: "<html><body>Beta stale content</body></html>",
+          },
+        };
+      }
+      return undefined;
+    });
+
+    const server = await createApp(
+      db,
+      makeTestConfig(dir, {
+        agentBackend: "model",
+        model: "openai/fixture",
+      }),
+    );
+    const owner = "local-user";
+
+    try {
+      const parent = await server.agent.createTask(owner, {
+        title: "Parent",
+        prompt: "Build space for Alpha and Beta",
+        reliabilityMode: "strict",
+      });
+      const childBeta = await server.agent.createTask(owner, {
+        title: "Beta Space Builder",
+        prompt: "Create a space for Beta",
+        input: {
+          parentTaskId: parent.id,
+          parentSpecRevision: 1,
+          profile: "space_builder",
+        },
+      });
+      // Pause parent so only childBeta runs in worker.tick().
+      await server.agent.control(owner, parent.id, "pause");
+
+      // The moment the model call starts for childBeta, revise parent to v2 removing childBeta.
+      // Revise via specCancel directly (without aborting the HTTP stream mid-flight) so we
+      // specifically prove `create_space` tool_write boundary throws StaleRunError before writing.
+      let revisedOnce = false;
+      onModelRequest = async () => {
+        if (revisedOnce) return;
+        revisedOnce = true;
+        await server.agent.specCancel.reviseTaskSpec(owner, parent.id, {
+          expectedSpecRevision: 1,
+          prompt: "Alpha only",
+          removedTargets: ["Beta"],
+          removedChildTaskIds: [childBeta.id],
+          reason: "Removed Beta while model was thinking",
+        });
+      };
+
+      await server.agent.worker.tick();
+
+      // Zero spaces created!
+      const spaces = await server.agent.spaces.list(owner);
+      assert.equal(spaces.length, 0);
+
+      // Child run must be marked `stale` and child task `cancelled` (never `succeeded`).
+      const runs = await server.agent.specCancel.listTaskRuns(owner, childBeta.id);
+      assert.equal(runs.length, 1);
+      assert.equal(runs[0].status, "stale");
+      assert.equal(runs[0].appliedRevision, 1);
+
+      const finalBeta = await server.agent.getTask(owner, childBeta.id);
+      assert.equal(finalBeta.status, "cancelled");
+    } finally {
+      await server.agent.stop();
+      await db.close();
       await rm(dir, { recursive: true, force: true });
     }
   });

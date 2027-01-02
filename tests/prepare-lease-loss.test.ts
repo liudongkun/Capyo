@@ -63,7 +63,11 @@ async function setup() {
 
 const context = (overrides: Partial<TaskContext> = {}): TaskContext => ({
   signal: new AbortController().signal,
+  runId: "lease-1",
+  leaseFence: 1,
+  appliedRevision: 1,
   guard: async () => {},
+  assertFresh: async () => {},
   checkpoint: async (patch: Partial<AgentTask>) => ({ ...baseTask(), ...patch }) as AgentTask,
   event: async () => {},
   ...overrides,

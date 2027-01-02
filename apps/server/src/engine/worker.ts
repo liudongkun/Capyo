@@ -1,7 +1,13 @@
 import { randomUUID } from "node:crypto";
 import type { AgentTask, RunEvent, TaskClaimKind } from "../../../../packages/domain/src/agent.ts";
+import type {
+  ReliabilityBoundary,
+  TaskRunStatus,
+} from "../../../../packages/domain/src/reliability.ts";
 import type { Store } from "../db.ts";
 import { backgroundFailure } from "../log.ts";
+import { StaleRunError, TaskCancelledError } from "./reliability/errors.ts";
+import { SpecCancelService } from "./reliability/spec-cancel.ts";
 
 export class LostLeaseError extends Error {
   constructor() {
@@ -9,17 +15,31 @@ export class LostLeaseError extends Error {
     this.name = "LostLeaseError";
   }
 }
+
 export interface TaskContext {
   signal: AbortSignal;
+  readonly runId: string;
+  readonly leaseFence: number;
+  readonly appliedRevision: number;
   guard(): Promise<void>;
+  assertFresh(boundary: ReliabilityBoundary): Promise<void>;
   checkpoint(patch: Partial<AgentTask>): Promise<AgentTask>;
   event(kind: RunEvent["kind"], title: string, detail?: string): Promise<void>;
 }
+
 export type TaskHandler = (
   owner: string,
   task: AgentTask,
   context: TaskContext,
 ) => Promise<Partial<AgentTask>>;
+
+function toTaskRunFinalStatus(status: string): TaskRunStatus {
+  if (status === "failed") return "failed";
+  if (status === "cancelled" || status === "cancelling") return "cancelled";
+  if (status === "uncertain") return "uncertain";
+  return "succeeded";
+}
+
 export class TaskWorker {
   private timer?: ReturnType<typeof setTimeout>;
   private activeLoop = false;
@@ -31,7 +51,9 @@ export class TaskWorker {
   private active = new Map<string, AbortController>();
   // Tasks this worker has started and not yet settled, including ones still being claimed.
   private inFlight = new Set<string>();
+  private readonly specCancel: SpecCancelService;
   lastTickAt?: string;
+
   constructor(
     private readonly db: Store,
     private readonly execute: TaskHandler,
@@ -40,24 +62,33 @@ export class TaskWorker {
       leaseMs?: number;
       pollMs?: number;
       idlePollMs?: number;
+      specCancel?: SpecCancelService;
       settled?: (owner: string, task: AgentTask) => Promise<void>;
     } = {},
-  ) {}
+  ) {
+    this.specCancel = options.specCancel ?? new SpecCancelService(db, { now: options.now });
+  }
+
   private get pollMs() {
     return this.options.pollMs ?? 1000;
   }
+
   private get idlePollMs() {
     return Math.max(this.pollMs, this.options.idlePollMs ?? this.pollMs);
   }
+
   private now() {
     return this.options.now?.() ?? Date.now();
   }
+
   get running() {
     return this.activeLoop;
   }
+
   get currentDelayMs() {
     return this.lastScheduledDelayMs;
   }
+
   private schedule(delayMs: number) {
     if (!this.activeLoop || this.stopping) return;
     if (this.timer) clearTimeout(this.timer);
@@ -67,6 +98,7 @@ export class TaskWorker {
       void this.tick().catch((error) => backgroundFailure("task worker tick", error));
     }, delayMs);
   }
+
   /** Wake the polling loop promptly after local enqueue, resume, retry, or approval changes. */
   wake(options: { resetBackoff?: boolean } = {}) {
     if (options.resetBackoff !== false) this.idleBackoffMs = 0;
@@ -77,6 +109,7 @@ export class TaskWorker {
     }
     this.schedule(0);
   }
+
   start() {
     if (this.activeLoop) return;
     this.stopping = false;
@@ -85,6 +118,7 @@ export class TaskWorker {
     this.wakeRequested = false;
     void this.tick().catch((error) => backgroundFailure("initial task worker tick", error));
   }
+
   async stop() {
     this.stopping = true;
     this.activeLoop = false;
@@ -93,9 +127,11 @@ export class TaskWorker {
     for (const controller of this.active.values()) controller.abort();
     while (this.inFlight.size || this.ticking) await new Promise((r) => setTimeout(r, 10));
   }
+
   abort(taskId: string) {
     this.active.get(taskId)?.abort();
   }
+
   async tick() {
     if (this.stopping) return;
     if (this.ticking) return;
@@ -112,10 +148,30 @@ export class TaskWorker {
           lastTickAt: this.lastTickAt,
         });
       const records = await this.db.scan<AgentTask>("tasks");
+
+      // Reconcile tasks in `cancelling` state without launching model runs.
+      for (const { owner, value: t } of records) {
+        if (this.inFlight.has(t.id)) continue;
+        if (t.status === "cancelling") {
+          const reconciled = await this.specCancel
+            .reconcileCancellation(owner, t.id)
+            .catch((error) => {
+              backgroundFailure("reconcile cancellation", error);
+              return null;
+            });
+          if (reconciled?.transitioned && this.options.settled) {
+            await this.options
+              .settled(owner, reconciled.task)
+              .catch((error) => backgroundFailure("settled cancelled task", error));
+          }
+        }
+      }
+
       const due = records.filter(
         ({ value: t }) =>
           !this.inFlight.has(t.id) &&
           (t.status === "queued" ||
+            (t.status === "retry_wait" && Date.parse(t.nextRunAt ?? "") <= this.now()) ||
             (t.status === "scheduled" && Date.parse(t.nextRunAt ?? "") <= this.now()) ||
             (t.status === "running" && Date.parse(t.leaseUntil ?? "") <= this.now()) ||
             t.status === "waiting_approval"),
@@ -161,7 +217,7 @@ export class TaskWorker {
         nextDelayMs = this.pollMs;
       } else {
         for (const { value: t } of records) {
-          if (t.status === "scheduled") {
+          if (t.status === "scheduled" || t.status === "retry_wait") {
             const delta = Date.parse(t.nextRunAt ?? "") - this.now();
             if (Number.isFinite(delta) && delta > 0) {
               earliestFutureMs = Math.min(earliestFutureMs, delta);
@@ -201,84 +257,182 @@ export class TaskWorker {
     }
     await Promise.all(started);
   }
+
   private async run(owner: string, previous: AgentTask) {
     if (this.stopping) return;
-    const leaseId = randomUUID(),
-      leaseMs = this.options.leaseMs ?? 60000;
-    const rawPending = previous.state?.pendingClaimKind;
-    const pendingClaimKind =
-      rawPending === "resume" || rawPending === "retry" || rawPending === "lease_recovery"
-        ? rawPending
-        : undefined;
-    const previousRunCount =
-      typeof previous.runCount === "number" ? previous.runCount : previous.attempts;
-    const previousResumeCount = typeof previous.resumeCount === "number" ? previous.resumeCount : 0;
-    const previousRetryCount = typeof previous.retryCount === "number" ? previous.retryCount : 0;
-    const claimKind: TaskClaimKind =
-      previous.status === "running"
-        ? "lease_recovery"
-        : pendingClaimKind
-          ? pendingClaimKind
-          : previous.status === "waiting_approval"
-            ? "resume"
-            : previous.status === "scheduled"
-              ? previousRunCount === 0
-                ? "initial"
-                : "schedule"
-              : previousRunCount === 0
-                ? "initial"
-                : "resume";
-    const isRetryClaim = claimKind === "retry" || claimKind === "lease_recovery";
-    const isResumeClaim = claimKind === "resume" || claimKind === "schedule";
-    const hasPendingKey =
-      previous.state != null && Object.hasOwn(previous.state, "pendingClaimKind");
-    const cleanState = hasPendingKey
-      ? (() => {
-          const { pendingClaimKind: _consumed, ...rest } = previous.state;
-          return rest;
-        })()
-      : undefined;
-    const expected: Record<string, unknown> = {
-      status: previous.status,
-      leaseId: previous.leaseId ?? null,
-    };
-    if (previous.status === "running") expected.leaseUntil = previous.leaseUntil;
-    if (hasPendingKey && previous.state.pendingClaimKind !== undefined) {
-      expected.state = { pendingClaimKind: previous.state.pendingClaimKind };
-    }
-    let task = await this.db.compareAndSwap<AgentTask>(owner, "tasks", previous.id, expected, {
-      status: "running",
-      leaseId,
-      leaseUntil: new Date(this.now() + leaseMs).toISOString(),
-      updatedAt: new Date(this.now()).toISOString(),
-      attempts: previous.attempts + 1,
-      runCount: previousRunCount + 1,
-      resumeCount: previousResumeCount + (isResumeClaim ? 1 : 0),
-      retryCount: previousRetryCount + (isRetryClaim ? 1 : 0),
-      ...(cleanState ? { state: cleanState } : {}),
+    const leaseMs = this.options.leaseMs ?? 60000;
+    const claimed = await this.db.transactionWithRetry(async (tx) => {
+      const row = await tx.rawQuery<{ data: AgentTask }>(
+        "SELECT data FROM records WHERE owner = $1 AND kind = 'tasks' AND id = $2 FOR UPDATE",
+        [owner, previous.id],
+      );
+      const current = row.rows[0]?.data;
+      if (!current) return null;
+      if (current.status !== previous.status) return null;
+      if ((current.leaseId ?? null) !== (previous.leaseId ?? null)) return null;
+      const nowMs = this.now();
+      if (current.status === "running") {
+        if (current.leaseUntil !== previous.leaseUntil) return null;
+        if (Date.parse(current.leaseUntil ?? "") > nowMs) return null;
+      }
+      if (current.status === "scheduled" || current.status === "retry_wait") {
+        if (Date.parse(current.nextRunAt ?? "") > nowMs) return null;
+      }
+
+      // Cancel intent always wins over claiming / resume / retry / scheduled wakeup.
+      const cancelIntent = await this.specCancel.getCancelIntent(owner, current.id, tx);
+      if (cancelIntent) {
+        if (cancelIntent.status !== "completed") {
+          await this.specCancel.reconcileSingleNodeInTx(tx, owner, current.id);
+        }
+        return null;
+      }
+
+      const rawPending = current.state?.pendingClaimKind;
+      const pendingClaimKind =
+        rawPending === "resume" || rawPending === "retry" || rawPending === "lease_recovery"
+          ? rawPending
+          : undefined;
+      const previousRunCount =
+        typeof current.runCount === "number" ? current.runCount : current.attempts;
+      const previousResumeCount = typeof current.resumeCount === "number" ? current.resumeCount : 0;
+      const previousRetryCount = typeof current.retryCount === "number" ? current.retryCount : 0;
+      const claimKind: TaskClaimKind =
+        current.status === "running"
+          ? "lease_recovery"
+          : current.status === "retry_wait"
+            ? "retry"
+            : pendingClaimKind
+              ? pendingClaimKind
+              : current.status === "waiting_approval"
+                ? "resume"
+                : current.status === "scheduled"
+                  ? previousRunCount === 0
+                    ? "initial"
+                    : "schedule"
+                  : previousRunCount === 0
+                    ? "initial"
+                    : "resume";
+      const isRetryClaim = claimKind === "retry" || claimKind === "lease_recovery";
+      const isResumeClaim = claimKind === "resume" || claimKind === "schedule";
+      const hasPendingKey =
+        current.state != null && Object.hasOwn(current.state, "pendingClaimKind");
+      const cleanState = hasPendingKey
+        ? (() => {
+            const { pendingClaimKind: _consumed, ...rest } = current.state;
+            return rest;
+          })()
+        : current.state;
+
+      const runId = randomUUID();
+      const leaseFence = (current.leaseFence ?? 0) + 1;
+      const appliedRevision = current.specRevision ?? 1;
+      const rootTaskId = current.rootTaskId ?? current.id;
+      const startedAt = new Date(nowMs).toISOString();
+      const leaseUntil = new Date(nowMs + leaseMs).toISOString();
+
+      const updated: AgentTask = {
+        ...current,
+        status: "running",
+        leaseId: runId,
+        leaseFence,
+        leaseUntil,
+        specRevision: appliedRevision,
+        rootTaskId,
+        updatedAt: startedAt,
+        attempts: current.attempts + 1,
+        runCount: previousRunCount + 1,
+        resumeCount: previousResumeCount + (isResumeClaim ? 1 : 0),
+        retryCount: previousRetryCount + (isRetryClaim ? 1 : 0),
+        state: cleanState,
+      };
+      await tx.put(owner, "tasks", updated);
+      await this.specCancel.registerTaskNode(owner, updated, { tx });
+      await tx.rawQuery(
+        `UPDATE task_tree_nodes
+         SET lease_fence = $3, spec_revision = $4, status = 'running', updated_at = $5::timestamptz
+         WHERE owner = $1 AND task_id = $2`,
+        [owner, updated.id, leaseFence, appliedRevision, startedAt],
+      );
+      await tx.rawQuery(
+        `INSERT INTO task_runs (
+          owner, run_id, task_id, root_task_id, lease_fence,
+          applied_revision, claim_kind, status, started_at
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, 'running', $8::timestamptz)`,
+        [owner, runId, updated.id, rootTaskId, leaseFence, appliedRevision, claimKind, startedAt],
+      );
+      return { task: updated, runId, leaseFence, appliedRevision, claimKind, startedAt };
     });
-    if (!task) return;
+    if (!claimed) return;
+
+    let task = claimed.task;
+    const { runId, leaseFence, appliedRevision, claimKind, startedAt } = claimed;
+    const leaseId = runId;
     const controller = new AbortController();
     this.active.set(task.id, controller);
     const taskId = task.id;
-    const guard = async () => {
-      const latest = await this.db.get<AgentTask>(owner, "tasks", taskId);
-      if (controller.signal.aborted || latest?.leaseId !== leaseId || latest.status !== "running")
-        throw new LostLeaseError();
-    };
-    const checkpoint = async (patch: Partial<AgentTask>) => {
+
+    const assertFresh = async (boundary: ReliabilityBoundary) => {
+      try {
+        await this.specCancel.assertRunFresh(owner, {
+          taskId,
+          runId,
+          leaseFence,
+          appliedRevision,
+          boundary,
+        });
+      } catch (error) {
+        if (error instanceof Error && error.message === "LOST_LEASE") {
+          throw new LostLeaseError();
+        }
+        throw error;
+      }
       if (controller.signal.aborted) throw new LostLeaseError();
+    };
+
+    const guard = async () => {
+      await assertFresh("checkpoint");
+    };
+
+    const checkpoint = async (patch: Partial<AgentTask>) => {
+      await assertFresh("checkpoint");
+      const nowIso = new Date(this.now()).toISOString();
+      const patchedEvidence =
+        patch.evidence && task.reliabilityMode === "strict"
+          ? patch.evidence.map((item) => ({
+              ...item,
+              runId: item.runId ?? runId,
+              appliedRevision: item.appliedRevision ?? appliedRevision,
+            }))
+          : patch.evidence;
       const next = await this.db.compareAndSwap<AgentTask>(
         owner,
         "tasks",
         taskId,
         { leaseId, status: "running" },
-        { ...patch, updatedAt: new Date(this.now()).toISOString() },
+        {
+          ...patch,
+          ...(patchedEvidence ? { evidence: patchedEvidence } : {}),
+          updatedAt: nowIso,
+        },
       );
-      if (!next) throw new LostLeaseError();
+      if (!next) {
+        await assertFresh("checkpoint");
+        throw new LostLeaseError();
+      }
+      if (patch.status) {
+        await this.db.rawQuery(
+          `UPDATE task_tree_nodes
+           SET status = $3, updated_at = $4::timestamptz
+           WHERE owner = $1 AND task_id = $2`,
+          [owner, taskId, patch.status, nowIso],
+        );
+      }
       task = next;
       return next;
     };
+
     const event = async (kind: RunEvent["kind"], title: string, detail = "") => {
       await guard();
       await this.db.put(owner, "run-events", {
@@ -290,7 +444,7 @@ export class TaskWorker {
         detail,
       });
     };
-    const startedAt = new Date(this.now()).toISOString();
+
     const heartbeat = setInterval(
       () => {
         void this.db
@@ -308,52 +462,147 @@ export class TaskWorker {
       },
       Math.max(10, Math.floor(leaseMs / 3)),
     );
+
+    let isolatedStale = false;
     try {
       await this.db.put(owner, "runs", {
-        id: leaseId,
+        id: runId,
         taskId,
         startedAt,
         status: "running",
         claimKind,
+        leaseFence,
+        appliedRevision,
       });
       const result = await this.execute(owner, task, {
         signal: controller.signal,
+        runId,
+        leaseFence,
+        appliedRevision,
         guard,
+        assertFresh,
         checkpoint,
         event,
       });
-      await checkpoint({ ...result, leaseId: null, leaseUntil: null });
+      await assertFresh("handoff");
+      const finalTask = await checkpoint({ ...result, leaseId: null, leaseUntil: null });
+      const finishedAt = new Date(this.now()).toISOString();
+      await this.db.rawQuery(
+        `UPDATE task_runs
+         SET status = $3, finished_at = $4::timestamptz
+         WHERE owner = $1 AND run_id = $2`,
+        [owner, runId, toTaskRunFinalStatus(finalTask.status), finishedAt],
+      );
       await this.db.put(owner, "runs", {
-        id: leaseId,
+        id: runId,
         taskId,
         startedAt,
-        finishedAt: new Date(this.now()).toISOString(),
+        finishedAt,
         status: result.status ?? task.status,
         claimKind,
+        leaseFence,
+        appliedRevision,
       });
     } catch (error) {
-      if (error instanceof LostLeaseError || controller.signal.aborted) {
-        const current = await this.db.get<AgentTask>(owner, "tasks", taskId);
-        const baseState =
-          current?.leaseId === leaseId && current.status === "running" ? current.state : task.state;
-        const { pendingClaimKind: _prevClaim, ...cleanBaseState } = baseState ?? {};
+      const finishedAt = new Date(this.now()).toISOString();
+      if (error instanceof StaleRunError) {
+        isolatedStale = true;
+        await this.specCancel.markRunStale(owner, {
+          taskId,
+          runId,
+          appliedRevision,
+          reason: error.message,
+          staleEvidence: task.evidence.filter((e) => e.runId === runId),
+        });
+      } else if (error instanceof TaskCancelledError) {
+        await this.db.rawQuery(
+          `UPDATE task_runs
+           SET status = 'cancelled', finished_at = $3::timestamptz
+           WHERE owner = $1 AND run_id = $2`,
+          [owner, runId, finishedAt],
+        );
         await this.db.compareAndSwap(
           owner,
-          "tasks",
-          taskId,
-          { leaseId, status: "running" },
-          {
-            status: "queued",
-            leaseId: null,
-            leaseUntil: null,
-            state: { ...cleanBaseState, pendingClaimKind: "lease_recovery" },
-            updatedAt: new Date(this.now()).toISOString(),
-          },
+          "runs",
+          runId,
+          { status: "running" },
+          { status: "cancelled", finishedAt },
         );
+        await this.specCancel.reconcileCancellation(owner, taskId).catch(() => undefined);
+      } else if (error instanceof LostLeaseError || controller.signal.aborted) {
+        const classification = await this.specCancel.classifyInterruption(owner, {
+          taskId,
+          runId,
+          appliedRevision,
+        });
+        if (classification.kind === "stale") {
+          isolatedStale = true;
+          await this.specCancel.markRunStale(owner, {
+            taskId,
+            runId,
+            appliedRevision,
+            reason: classification.reason,
+            staleEvidence: task.evidence.filter((e) => e.runId === runId),
+          });
+        } else if (classification.kind === "cancelled") {
+          await this.db.rawQuery(
+            `UPDATE task_runs
+             SET status = 'cancelled', finished_at = $3::timestamptz
+             WHERE owner = $1 AND run_id = $2`,
+            [owner, runId, finishedAt],
+          );
+          await this.db.compareAndSwap(
+            owner,
+            "runs",
+            runId,
+            { status: "running" },
+            { status: "cancelled", finishedAt },
+          );
+          await this.specCancel.reconcileCancellation(owner, taskId).catch(() => undefined);
+        } else {
+          const current = await this.db.get<AgentTask>(owner, "tasks", taskId);
+          const baseState =
+            current?.leaseId === leaseId && current.status === "running"
+              ? current.state
+              : task.state;
+          const { pendingClaimKind: _prevClaim, ...cleanBaseState } = baseState ?? {};
+          const requeued = await this.db.compareAndSwap<AgentTask>(
+            owner,
+            "tasks",
+            taskId,
+            { leaseId, status: "running" },
+            {
+              status: "queued",
+              leaseId: null,
+              leaseUntil: null,
+              state: { ...cleanBaseState, pendingClaimKind: "lease_recovery" },
+              updatedAt: finishedAt,
+            },
+          );
+          if (requeued) {
+            await this.db.rawQuery(
+              `UPDATE task_tree_nodes SET status = 'queued', updated_at = $3::timestamptz WHERE owner = $1 AND task_id = $2`,
+              [owner, taskId, finishedAt],
+            );
+          }
+          await this.db.rawQuery(
+            `UPDATE task_runs
+             SET status = 'interrupted', finished_at = $3::timestamptz
+             WHERE owner = $1 AND run_id = $2`,
+            [owner, runId, finishedAt],
+          );
+          await this.db.compareAndSwap(
+            owner,
+            "runs",
+            runId,
+            { status: "running" },
+            { status: "interrupted", finishedAt },
+          );
+        }
       } else {
         const detail = error instanceof Error ? error.message : "Task execution failed";
-        await event("error", "Task needs attention", detail).catch((error) =>
-          backgroundFailure("record task error", error),
+        await event("error", "Task needs attention", detail).catch((eventError) =>
+          backgroundFailure("record task error", eventError),
         );
         await this.db.compareAndSwap(
           owner,
@@ -365,25 +614,35 @@ export class TaskWorker {
             error: detail,
             leaseId: null,
             leaseUntil: null,
-            updatedAt: new Date(this.now()).toISOString(),
+            updatedAt: finishedAt,
           },
         );
+        await this.db.rawQuery(
+          `UPDATE task_tree_nodes SET status = 'failed', updated_at = $3::timestamptz WHERE owner = $1 AND task_id = $2`,
+          [owner, taskId, finishedAt],
+        );
+        await this.db.rawQuery(
+          `UPDATE task_runs
+           SET status = 'failed', finished_at = $3::timestamptz
+           WHERE owner = $1 AND run_id = $2`,
+          [owner, runId, finishedAt],
+        );
+        await this.db.compareAndSwap(
+          owner,
+          "runs",
+          runId,
+          { status: "running" },
+          { status: "failed", finishedAt },
+        );
       }
-      await this.db.compareAndSwap(
-        owner,
-        "runs",
-        leaseId,
-        { status: "running" },
-        {
-          status: controller.signal.aborted ? "interrupted" : "failed",
-          finishedAt: new Date(this.now()).toISOString(),
-        },
-      );
     } finally {
       clearInterval(heartbeat);
       this.active.delete(taskId);
     }
-    const settled = await this.db.get<AgentTask>(owner, "tasks", taskId);
-    if (settled && this.options.settled) await this.options.settled(owner, settled);
+
+    if (!isolatedStale) {
+      const settled = await this.db.get<AgentTask>(owner, "tasks", taskId);
+      if (settled && this.options.settled) await this.options.settled(owner, settled);
+    }
   }
 }

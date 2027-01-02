@@ -7,6 +7,7 @@ import {
   createTaskSchema,
   memoryLayerSchema,
 } from "../../../../packages/domain/src/agent.ts";
+import { reviseTaskSpecInputSchema } from "../../../../packages/domain/src/reliability.ts";
 import { AppError } from "../errors.ts";
 import { getCompactionAnchor, readOffloadedToolOutput } from "./compaction.ts";
 import type { AgentService } from "./service.ts";
@@ -44,6 +45,27 @@ export function agentRoutes(service: AgentService): Hono<{ Variables: { owner: s
       .object({ action: z.enum(["pause", "resume", "cancel", "retry"]) })
       .parse(await c.req.json());
     return c.json(await service.control(c.get("owner"), c.req.param("id"), action));
+  });
+  app.post("/tasks/:id/revise", async (c) => {
+    const body = reviseTaskSpecInputSchema.parse(await c.req.json());
+    return c.json(await service.reviseTaskSpec(c.get("owner"), c.req.param("id"), body));
+  });
+  app.get("/tasks/:id/reliability", async (c) =>
+    c.json(await service.getTaskReliability(c.get("owner"), c.req.param("id"))),
+  );
+  app.post("/reliability/write-pause", async (c) => {
+    const body = z
+      .object({
+        pauseNewWrites: z.boolean(),
+        reason: z.string().trim().max(1000).optional(),
+      })
+      .parse(await c.req.json());
+    return c.json(
+      await service.breaker.setWritePause(body.pauseNewWrites, {
+        reason: body.reason,
+        updatedBy: c.get("owner"),
+      }),
+    );
   });
   app.post("/tasks/:id/input", async (c) => {
     const body = z

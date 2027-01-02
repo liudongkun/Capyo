@@ -22,10 +22,32 @@ import {
   subagentRolePrompt,
 } from "./loop/subagents.ts";
 import type { ForkPointer, ForkSnapshot } from "./loop/types.ts";
+import { StaleRunError, TaskCancelledError } from "./reliability/errors.ts";
 import type { AgentService } from "./service.ts";
 import { tanstackAgent } from "./tanstack-agent.ts";
 import { formatTurnTimestamp } from "./temporal.ts";
-import type { TaskContext } from "./worker.ts";
+import { LostLeaseError, type TaskContext } from "./worker.ts";
+
+const WRITE_TOOL_NAMES = new Set([
+  "create_space",
+  "update_space",
+  "save_artifact",
+  "fill_pdf",
+  "prepare_email",
+  "prepare_event",
+  "delegate_subtask",
+  "finish_task",
+]);
+
+function isFatalBoundaryError(
+  error: unknown,
+): error is StaleRunError | TaskCancelledError | LostLeaseError {
+  return (
+    error instanceof StaleRunError ||
+    error instanceof TaskCancelledError ||
+    error instanceof LostLeaseError
+  );
+}
 
 export type TaskAnswer = { question?: string; answer: string };
 
@@ -66,6 +88,15 @@ export async function executeModelTask(
   // Validate depth guard up front so misconfigured recursive tasks fail fast without spending tokens.
   const currentDepth = assertSubagentDepth(parentDepth);
   let outcome: Partial<AgentTask> | undefined;
+  let fatalBoundaryError: StaleRunError | TaskCancelledError | LostLeaseError | undefined;
+  let abortAgentRun: (() => void) | undefined;
+  const captureAndRethrowBoundary = (error: unknown): never => {
+    if (isFatalBoundaryError(error)) {
+      fatalBoundaryError = error;
+      abortAgentRun?.();
+    }
+    throw error;
+  };
   const operations =
     task.state.operations && typeof task.state.operations === "object"
       ? (task.state.operations as Record<string, unknown>)
@@ -102,11 +133,23 @@ export async function executeModelTask(
               status: outcome.status,
               reason: "The task is waiting or finished; do not perform more actions.",
             };
-          await ctx.guard();
+          const boundary = WRITE_TOOL_NAMES.has(name) ? "tool_write" : "checkpoint";
+          try {
+            await ctx.assertFresh(boundary);
+          } catch (error) {
+            captureAndRethrowBoundary(error);
+          }
           await ctx.event("step", description);
           try {
             return await execute(parameters.parse(args));
           } catch (error) {
+            if (
+              error instanceof StaleRunError ||
+              error instanceof TaskCancelledError ||
+              (error instanceof LostLeaseError && task.reliabilityMode === "strict")
+            ) {
+              captureAndRethrowBoundary(error);
+            }
             const message = error instanceof Error ? error.message : "Tool failed";
             await ctx.event("error", `${name} failed`, message);
             return { error: message };
@@ -153,13 +196,21 @@ export async function executeModelTask(
   const tools = [
     ...spaceTools(service.spaces, owner, `task:${task.id}`, async () => {
       if (outcome) throw new Error("The task is waiting or finished.");
-      await ctx.guard();
+      try {
+        await ctx.assertFresh("tool_write");
+      } catch (error) {
+        captureAndRethrowBoundary(error);
+      }
     }),
     ...computerTools(service.computer, service.files, owner, `task:${task.id}`, {
       signal: ctx.signal,
       before: async () => {
         if (outcome) throw new Error("Task is waiting or finished; do not perform more actions");
-        await ctx.guard();
+        try {
+          await ctx.assertFresh("tool_write");
+        } catch (error) {
+          captureAndRethrowBoundary(error);
+        }
       },
     }),
     tool(
@@ -353,6 +404,7 @@ export async function executeModelTask(
         brief: taskBriefSchema.optional(),
       }),
       async ({ title, prompt, profile: childProfile, brief }) => {
+        await ctx.assertFresh("tool_write");
         assertSubagentDepth(currentDepth);
         const subKey = createHash("sha256")
           .update(JSON.stringify({ brief: brief ?? null, profile: childProfile, prompt, title }))
@@ -366,10 +418,14 @@ export async function executeModelTask(
             title,
             prompt,
             ...(brief ? { brief } : {}),
+            ...(task.reliabilityMode ? { reliabilityMode: task.reliabilityMode } : {}),
             input: {
               profile: childProfile,
               parentDepth: currentDepth,
               parentTaskId: task.id,
+              rootTaskId: task.rootTaskId ?? task.id,
+              parentSpecRevision: ctx.appliedRevision,
+              ...(task.reliabilityMode ? { reliabilityMode: task.reliabilityMode } : {}),
               ...(inheritedFork ? { fork: inheritedFork } : {}),
             },
           },
@@ -401,6 +457,7 @@ export async function executeModelTask(
         unresolved: z.array(z.string().trim().min(1).max(1000)).max(20).optional(),
       }),
       async ({ summary, evidence, unresolved }) => {
+        await ctx.assertFresh("handoff");
         const brief = task.input.brief as TaskBrief | undefined;
         const gate = evaluateCompletionGate({
           profile,
@@ -413,6 +470,7 @@ export async function executeModelTask(
         if (!gate.ok) {
           return { accepted: false, error: gate.reason };
         }
+        await ctx.assertFresh("handoff");
         const artifact = await service.artifact(
           owner,
           task,
@@ -467,9 +525,10 @@ export async function executeModelTask(
     tools,
     allowedTools,
     roleLabel: profile,
-    shouldContinue: () => outcome === undefined,
+    shouldContinue: () => outcome === undefined && fatalBoundaryError === undefined,
     prompt: staticWorkerPrompt,
   });
+  abortAgentRun = () => agent.abortRun();
   const runClock = formatTurnTimestamp(
     Date.now(),
     Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
@@ -537,49 +596,54 @@ export async function executeModelTask(
   let text = "";
   let runError: string | undefined;
   let lastUsage: Record<string, unknown> | undefined;
-  await new Promise<void>((resolve, reject) => {
-    const timeout = setTimeout(() => {
-      agent.abortRun();
-      reject(new Error("Model run timed out after five minutes"));
-    }, 300000);
-    const abort = () => {
-      clearTimeout(timeout);
-      agent.abortRun();
-      reject(new Error("Task interrupted"));
-    };
-    ctx.signal.addEventListener("abort", abort, { once: true });
-    agent.run(input).subscribe({
-      next: (event) => {
-        if (
-          (event.type === EventType.TEXT_MESSAGE_CHUNK ||
-            event.type === EventType.TEXT_MESSAGE_CONTENT) &&
-          "delta" in event &&
-          typeof event.delta === "string"
-        )
-          text += event.delta;
-        if (
-          event.type === EventType.RUN_FINISHED &&
-          "usage" in event &&
-          event.usage &&
-          typeof event.usage === "object"
-        ) {
-          lastUsage = event.usage as Record<string, unknown>;
-        }
-        if (event.type === EventType.RUN_ERROR && "message" in event)
-          runError = String(event.message);
-      },
-      error: (error) => {
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        agent.abortRun();
+        reject(new Error("Model run timed out after five minutes"));
+      }, 300000);
+      const abort = () => {
         clearTimeout(timeout);
-        ctx.signal.removeEventListener("abort", abort);
-        reject(error);
-      },
-      complete: () => {
-        clearTimeout(timeout);
-        ctx.signal.removeEventListener("abort", abort);
-        resolve();
-      },
+        agent.abortRun();
+        reject(fatalBoundaryError ?? new Error("Task interrupted"));
+      };
+      ctx.signal.addEventListener("abort", abort, { once: true });
+      agent.run(input).subscribe({
+        next: (event) => {
+          if (
+            (event.type === EventType.TEXT_MESSAGE_CHUNK ||
+              event.type === EventType.TEXT_MESSAGE_CONTENT) &&
+            "delta" in event &&
+            typeof event.delta === "string"
+          )
+            text += event.delta;
+          if (
+            event.type === EventType.RUN_FINISHED &&
+            "usage" in event &&
+            event.usage &&
+            typeof event.usage === "object"
+          ) {
+            lastUsage = event.usage as Record<string, unknown>;
+          }
+          if (event.type === EventType.RUN_ERROR && "message" in event)
+            runError = String(event.message);
+        },
+        error: (error) => {
+          clearTimeout(timeout);
+          ctx.signal.removeEventListener("abort", abort);
+          reject(error);
+        },
+        complete: () => {
+          clearTimeout(timeout);
+          ctx.signal.removeEventListener("abort", abort);
+          resolve();
+        },
+      });
     });
-  });
+  } catch (error) {
+    if (fatalBoundaryError) throw fatalBoundaryError;
+    throw error;
+  }
   const providerPrompt = Number(
     lastUsage?.promptTokens ?? lastUsage?.inputTokens ?? lastUsage?.prompt_tokens ?? 0,
   );
@@ -605,6 +669,7 @@ export async function executeModelTask(
       source: llmTarget.source,
     })
     .catch(() => undefined);
+  if (fatalBoundaryError) throw fatalBoundaryError;
   if (runError) throw new Error(runError);
   if (text) await ctx.event("step", "Agent update", text.slice(0, 12000));
   return (
