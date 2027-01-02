@@ -47,7 +47,7 @@ export const SUBAGENT_ROLES: Record<SubagentProfile, SubagentRoleConfig> = {
       "finish_task",
     ]),
     prompt:
-      "Role: coordinator subagent. Break a complex objective into focused leaf subtasks using delegate_subtask (general, researcher, space_builder, or browser). Do not poll or wait for queued subtasks; summarize what was dispatched and call finish_task.",
+      "Role: coordinator subagent. Break a complex objective into focused leaf subtasks using delegate_subtask (general, researcher, space_builder, or browser) registered under the shared rootTaskId, then return a concise breakdown summary via finish_task so the main-chat task ledger can track progress and selectively rework any missing pieces.",
     maxSteps: 12,
     canDelegate: true,
     exposedToChat: true,

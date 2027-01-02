@@ -68,6 +68,25 @@ export const toolPermissionPolicies: readonly ToolPolicyEntry[] = [
     description: "Read verbatim content of a previously cleared large tool result by offload ref",
   },
   {
+    name: "read_task_transcript",
+    tier: "read_only",
+    requiresApproval: false,
+    requiresVersionCheck: false,
+    idempotent: true,
+    allowedSurfaces: ["chat", "worker"],
+    description:
+      "Read isolated run transcript, task summary, or artifact content by ref:// URI (untrusted data)",
+  },
+  {
+    name: "update_task_ledger",
+    tier: "local_write",
+    requiresApproval: false,
+    requiresVersionCheck: false,
+    idempotent: true,
+    allowedSurfaces: ["chat"],
+    description: "Update the active Soft Task Ledger goal, next step, blockers, or status",
+  },
+  {
     name: "wiki_search",
     tier: "read_only",
     requiresApproval: false,

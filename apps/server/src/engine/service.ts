@@ -54,6 +54,10 @@ import {
   DurableInboxService,
   type InboxUrgency,
 } from "./continuity/inbox.ts";
+import {
+  SoftTaskLedgerService,
+  type ThreadContinuityRecoverySummary,
+} from "./continuity/ledger.ts";
 import { artifactRef, RunTranscriptService, runRef, taskRef } from "./continuity/transcript.ts";
 import { analyzeSpending } from "./finance.ts";
 import { runAgent } from "./kernel/run-agent.ts";
@@ -113,6 +117,7 @@ export class AgentService {
   readonly persona: PersonaService;
   readonly threads: ThreadService;
   readonly inbox: DurableInboxService;
+  readonly ledger: SoftTaskLedgerService;
   readonly transcripts: RunTranscriptService;
   readonly userLlm: UserLlmService;
   readonly breaker: ReliabilityBreakerService;
@@ -154,6 +159,7 @@ export class AgentService {
     this.spaces = new SpacesService(db);
     this.threads = new ThreadService(db);
     this.inbox = new DurableInboxService(db, config);
+    this.ledger = new SoftTaskLedgerService(db);
     this.transcripts = new RunTranscriptService(db);
     this.onKernelEvent((event) => this.transcripts.handleKernelEvent(event));
     this.feed = new FeedService(this);
@@ -612,6 +618,30 @@ export class AgentService {
       }
       return current;
     });
+    if (
+      this.config.continuityMode !== "legacy" &&
+      !saved.input.schedule &&
+      ["agent", "document", "finance", "plan"].includes(saved.kind)
+    ) {
+      await this.ledger
+        .recordChildSpawned(owner, {
+          rootTaskId: saved.rootTaskId ?? saved.id,
+          threadId: typeof saved.input.threadId === "string" ? saved.input.threadId : null,
+          goal:
+            typeof saved.input.ledgerGoal === "string"
+              ? saved.input.ledgerGoal
+              : (parentTask?.title ?? rootTask?.title ?? saved.title),
+          taskId: saved.id,
+          title: saved.title,
+          profile: typeof saved.input.profile === "string" ? saved.input.profile : saved.kind,
+          status: saved.status,
+          specRevision:
+            typeof saved.input.parentSpecRevision === "number"
+              ? saved.input.parentSpecRevision
+              : (saved.specRevision ?? 1),
+        })
+        .catch(() => undefined);
+    }
     if (saved.status === "queued") this.worker.wake();
     return saved;
   }
@@ -660,8 +690,33 @@ export class AgentService {
         }
       }
     }
+    if (this.config.continuityMode !== "legacy") {
+      const rootTaskId = result.task.rootTaskId ?? result.task.id;
+      const newRev = result.revision.revision;
+      await this.inbox.markStaleBySpecRevision(owner, rootTaskId, newRev).catch(() => undefined);
+      await this.ledger
+        .advanceSpecRevision(owner, {
+          rootTaskId,
+          newSpecRevision: newRev,
+          invalidatedTaskIds: result.revision.diff.invalidatedChildTaskIds,
+          cancelledTaskIds: result.cancelledTaskIds,
+          goal: result.task.title,
+          reason: parsed.reason,
+        })
+        .catch(() => undefined);
+    }
     if (result.task.status === "queued") this.worker.wake();
     return result;
+  }
+
+  /** Read-only recovery projection for reopening a closed chat thread (no frontend memory state). */
+  async getThreadContinuitySnapshot(
+    owner: string,
+    threadId?: string,
+  ): Promise<ThreadContinuityRecoverySummary> {
+    const resolvedThreadId =
+      threadId?.trim() || (await this.threads.ensureMainThread(owner)).threadId;
+    return this.ledger.buildRecoverySummary(owner, resolvedThreadId, this.inbox);
   }
 
   async cancelTask(
@@ -1517,11 +1572,16 @@ export class AgentService {
     allTasks: readonly AgentTask[],
   ): SiblingProgress | null {
     const rootTaskId = task.rootTaskId;
-    if (!rootTaskId || rootTaskId === task.id) return null;
+    if (!rootTaskId) return null;
     const settledStatuses = new Set(["succeeded", "failed", "waiting_input", "cancelled"]);
-    const group = allTasks.filter((c) => c.rootTaskId === rootTaskId && c.id !== rootTaskId);
+    const group = allTasks.filter(
+      (c) =>
+        c.rootTaskId === rootTaskId && !(c.id === rootTaskId && c.input?.profile === "coordinator"),
+    );
     const byId = new Map(group.map((t) => [t.id, t]));
-    byId.set(task.id, task);
+    if (!(task.id === rootTaskId && task.input?.profile === "coordinator")) {
+      byId.set(task.id, task);
+    }
     const siblingsRaw = [...byId.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
     if (siblingsRaw.length < 2) return null;
     const parentTask = allTasks.find((t) => t.id === rootTaskId);
@@ -1643,14 +1703,24 @@ export class AgentService {
     // interrupt-channel renderer.
     if (task.kind !== "proactive") {
       const hasExplicitRootGroup = Boolean(task.rootTaskId && task.rootTaskId !== task.id);
+      const existingLedger =
+        !hasExplicitRootGroup && task.rootTaskId && this.config.continuityMode !== "legacy"
+          ? await this.ledger.get(owner, task.rootTaskId).catch(() => null)
+          : null;
+      const hasLedgerGroup = Boolean(
+        existingLedger && existingLedger.done.length + existingLedger.waiting.length >= 2,
+      );
       const hasGroup =
         typeof task.input.parentTaskId === "string" ||
         typeof task.input.fanoutGroupId === "string" ||
-        hasExplicitRootGroup;
+        hasExplicitRootGroup ||
+        hasLedgerGroup;
       const allTasks = hasGroup ? await this.db.list<AgentTask>(owner, "tasks") : [];
       const siblingProgress = hasGroup
         ? (summarizeSiblingProgress(task, allTasks) ??
-          (hasExplicitRootGroup ? this.summarizeRootGroupProgress(task, allTasks) : null))
+          (hasExplicitRootGroup || hasLedgerGroup
+            ? this.summarizeRootGroupProgress(task, allTasks)
+            : null))
         : null;
       const card = formatHandoffCard(task, {
         superseded: Boolean(task.state.supersededByTaskId),
@@ -1735,6 +1805,33 @@ export class AgentService {
         "conversation-settings",
         "main",
       );
+      if (!isSchedule && ["agent", "document", "finance", "plan"].includes(task.kind)) {
+        await this.ledger
+          .syncChildOutcome(owner, {
+            rootTaskId: groupRootId,
+            threadId:
+              typeof task.input.threadId === "string"
+                ? task.input.threadId
+                : (mainMeta?.threadId ?? null),
+            taskId: task.id,
+            title: task.title,
+            profile: typeof task.input.profile === "string" ? task.input.profile : task.kind,
+            status: task.status,
+            summary,
+            refs,
+            blocker:
+              task.status === "failed"
+                ? (task.error ?? "执行失败")
+                : task.status === "waiting_input"
+                  ? (task.question ?? "需要补充信息")
+                  : task.status === "waiting_approval"
+                    ? "等待用户审批"
+                    : undefined,
+            specRevision: effectiveSpecRevision,
+            isCoordinator: task.input.profile === "coordinator",
+          })
+          .catch(() => undefined);
+      }
       const { event: inboxEvent, inserted } = await this.inbox.enqueue({
         owner,
         threadId: mainMeta?.threadId ?? null,
