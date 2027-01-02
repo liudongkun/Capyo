@@ -102,6 +102,8 @@ test("Layer 2: subagent role isolation, depth<=2 limit, and stale/idempotent han
     "read_interviews",
     "search_web",
     "browse_web",
+    "read_web",
+    "read_space",
     "create_space",
     "prepare_email",
     "delegate_subtask",
@@ -141,30 +143,79 @@ test("Layer 2: subagent role isolation, depth<=2 limit, and stale/idempotent han
     "set_plan",
     "search_web",
     "browse_web",
+    "read_web",
     "save_artifact",
     "finish_task",
   ]);
   assert.equal(researcher.includes("prepare_email"), false);
   assert.equal(researcher.includes("delegate_subtask"), false);
+  assert.equal(researcher.includes("read_space"), false);
+  assert.equal(researcher.includes("read_interviews"), false);
+
+  const browserRole = selectSubagentTools(sampleTools, "browser").map((x) => x.name);
+  assert.deepEqual(browserRole, [
+    "set_plan",
+    "browse_web",
+    "read_web",
+    "save_artifact",
+    "finish_task",
+  ]);
+  assert.equal(browserRole.includes("read_space"), false);
+  assert.equal(browserRole.includes("read_interviews"), false);
 
   // Even `general` (allowedTools: null) must not receive `delegate_subtask`.
   const general = selectSubagentTools(sampleTools, "general").map((x) => x.name);
   assert.equal(general.includes("delegate_subtask"), false);
   assert.equal(general.includes("prepare_email"), true);
+  assert.equal(general.includes("read_space"), true);
+  assert.equal(general.includes("read_interviews"), true);
+  assert.equal(general.includes("browse_web"), true);
+  assert.equal(general.includes("read_web"), true);
 
-  // Only `coordinator` receives `delegate_subtask`, and cannot directly send mail.
+  // Only `coordinator` receives `delegate_subtask`; it can read interviews, cannot read spaces or send mail.
   const coordinator = selectSubagentTools(sampleTools, "coordinator").map((x) => x.name);
   assert.equal(coordinator.includes("delegate_subtask"), true);
+  assert.equal(coordinator.includes("read_interviews"), true);
   assert.equal(coordinator.includes("prepare_email"), false);
+  assert.equal(coordinator.includes("read_space"), false);
+  assert.equal(coordinator.includes("browse_web"), false);
 
-  // Layer-3 roles stay strictly read-only.
+  // Layer-3 roles stay strictly read-only, aligned on `read_interviews`, `browse_web`, and `read_web`, without `read_space`.
+  const scheduleRole = selectSubagentTools(sampleTools, "schedule").map((x) => x.name);
+  assert.equal(scheduleRole.includes("prepare_email"), false);
+  assert.equal(scheduleRole.includes("delegate_subtask"), false);
+  assert.equal(scheduleRole.includes("read_space"), false);
+  assert.equal(scheduleRole.includes("read_interviews"), true);
+  assert.equal(scheduleRole.includes("browse_web"), true);
+  assert.equal(scheduleRole.includes("read_web"), true);
+
   const proactive = selectSubagentTools(sampleTools, "proactive").map((x) => x.name);
   assert.equal(proactive.includes("prepare_email"), false);
   assert.equal(proactive.includes("delegate_subtask"), false);
+  assert.equal(proactive.includes("read_space"), false);
   assert.equal(proactive.includes("read_workspace"), true);
+  assert.equal(proactive.includes("read_interviews"), true);
+  assert.equal(proactive.includes("browse_web"), true);
+  assert.equal(proactive.includes("read_web"), true);
 
+  // `space_builder` gets `read_space` (for revision-safe updates) and remains isolated from interviews/web.
   const builder = selectSubagentTools(sampleTools, "space_builder").map((x) => x.name);
-  assert.deepEqual(builder, ["set_plan", "create_space", "save_artifact", "finish_task"]);
+  assert.deepEqual(builder, [
+    "set_plan",
+    "read_space",
+    "create_space",
+    "save_artifact",
+    "finish_task",
+  ]);
+  assert.equal(builder.includes("read_interviews"), false);
+  assert.equal(builder.includes("browse_web"), false);
+
+  // Governance policy registers `read_web` on the worker surface alongside `browse_web`.
+  assert.equal(assertToolPermission("read_web", { surface: "worker" }).tier, "read_only");
+  assert.throws(
+    () => assertToolPermission("read_web", { surface: "chat" }),
+    /cannot execute on surface "chat"/i,
+  );
 
   assert.equal(assertSubagentDepth(0), 1);
   assert.equal(assertSubagentDepth(1), 2);

@@ -3,10 +3,12 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { createApp } from "../apps/server/src/app.ts";
 import { createStore } from "../apps/server/src/db.ts";
 import { analyzeSpending } from "../apps/server/src/engine/finance.ts";
-import { TaskWorker } from "../apps/server/src/engine/worker.ts";
-import type { AgentTask } from "../packages/domain/src/agent.ts";
+import { formatHandoffCard } from "../apps/server/src/engine/loop/subagents.ts";
+import { LostLeaseError, TaskWorker } from "../apps/server/src/engine/worker.ts";
+import type { AgentTask, TaskClaimKind } from "../packages/domain/src/agent.ts";
 
 function task(id = "task1"): AgentTask {
   return {
@@ -304,6 +306,222 @@ test("idle worker sleeps until the next scheduled task instead of polling every 
     assert.equal(worker.currentDelayMs, 12_000);
   } finally {
     await worker.stop();
+    await db.close();
+  }
+});
+
+test("claim counters separate normal resumes and schedules from retries and lease recovery", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "openfuse-claim-counters-"));
+  const db = await createStore();
+  const server = await createApp(db, {
+    mode: "sample",
+    port: 8787,
+    host: "127.0.0.1",
+    publicUrl: "http://localhost:8787",
+    dataDir: dir,
+    agentBackend: "sample",
+    googleRedirectUri: "http://localhost:8787/api/google/callback",
+    allowedOrigins: [],
+  });
+  try {
+    let clock = Date.parse("2026-12-26T00:00:00.000Z");
+    const observedStates: Record<string, unknown>[] = [];
+    let step = 0;
+    const worker = new TaskWorker(
+      db,
+      async (_owner, current) => {
+        observedStates.push({ ...current.state });
+        step++;
+        if (step === 1) return { status: "waiting_input", question: "Need detail" };
+        if (step === 2) return { status: "paused" };
+        if (step === 3) return { status: "paused" };
+        if (step === 4) {
+          await db.put("local-user", "actions", { id: "act-ok", status: "awaiting_review" });
+          return { status: "waiting_approval", actionId: "act-ok" };
+        }
+        if (step === 5) {
+          return {
+            status: "scheduled",
+            actionId: null,
+            nextRunAt: new Date(clock + 60_000).toISOString(),
+          };
+        }
+        if (step === 6) throw new Error("boom");
+        if (step === 7) throw new LostLeaseError();
+        return { status: "succeeded", result: "All done" };
+      },
+      { now: () => clock },
+    );
+
+    const created = await server.agent.createTask("local-user", {
+      title: "Lifecycle counter check",
+      prompt: "Run multi-step task",
+    });
+    assert.equal(created.attempts, 0);
+    assert.equal(created.runCount, 0);
+    assert.equal(created.resumeCount, 0);
+    assert.equal(created.retryCount, 0);
+
+    // 1. Initial claim -> waiting_input
+    await worker.tick();
+    let saved = await server.agent.getTask("local-user", created.id);
+    assert.equal(saved.status, "waiting_input");
+    assert.equal(saved.attempts, 1);
+    assert.equal(saved.runCount, 1);
+    assert.equal(saved.resumeCount, 0);
+    assert.equal(saved.retryCount, 0);
+
+    // 2. answer() -> resume (must NOT increment retryCount)
+    await server.agent.answer("local-user", created.id, "Here is the detail");
+    clock += 1_000;
+    await worker.tick();
+    saved = await server.agent.getTask("local-user", created.id);
+    assert.equal(saved.status, "paused");
+    assert.equal(saved.attempts, 2);
+    assert.equal(saved.runCount, 2);
+    assert.equal(saved.resumeCount, 1);
+    assert.equal(saved.retryCount, 0);
+
+    // 3. control("resume") -> resume
+    await server.agent.control("local-user", created.id, "resume");
+    clock += 1_000;
+    await worker.tick();
+    saved = await server.agent.getTask("local-user", created.id);
+    assert.equal(saved.status, "paused");
+    assert.equal(saved.attempts, 3);
+    assert.equal(saved.runCount, 3);
+    assert.equal(saved.resumeCount, 2);
+    assert.equal(saved.retryCount, 0);
+
+    // 4. steerTask() on paused -> resume -> waiting_approval
+    await server.agent.steerTask("local-user", created.id, "Proceed with plan B");
+    clock += 1_000;
+    await worker.tick();
+    saved = await server.agent.getTask("local-user", created.id);
+    assert.equal(saved.status, "waiting_approval");
+    assert.equal(saved.attempts, 4);
+    assert.equal(saved.runCount, 4);
+    assert.equal(saved.resumeCount, 3);
+    assert.equal(saved.retryCount, 0);
+
+    // 5. Approval completes -> resume -> scheduled
+    await db.put("local-user", "actions", { id: "act-ok", status: "succeeded" });
+    clock += 1_000;
+    await worker.tick();
+    saved = await server.agent.getTask("local-user", created.id);
+    assert.equal(saved.status, "scheduled");
+    assert.equal(saved.attempts, 5);
+    assert.equal(saved.runCount, 5);
+    assert.equal(saved.resumeCount, 4);
+    assert.equal(saved.retryCount, 0);
+
+    // 6. Scheduled continuation -> schedule -> throws -> failed
+    clock += 61_000;
+    await worker.tick();
+    saved = await server.agent.getTask("local-user", created.id);
+    assert.equal(saved.status, "failed");
+    assert.equal(saved.attempts, 6);
+    assert.equal(saved.runCount, 6);
+    assert.equal(saved.resumeCount, 5);
+    assert.equal(saved.retryCount, 0);
+
+    // 7. control("retry") -> retry -> throws LostLeaseError -> requeued with lease_recovery
+    await server.agent.control("local-user", created.id, "retry");
+    clock += 1_000;
+    await worker.tick();
+    saved = await server.agent.getTask("local-user", created.id);
+    assert.equal(saved.status, "queued");
+    assert.equal(saved.attempts, 7);
+    assert.equal(saved.runCount, 7);
+    assert.equal(saved.resumeCount, 5);
+    assert.equal(saved.retryCount, 1);
+
+    // 8. Next tick claims the LostLeaseError requeue as lease_recovery -> succeeds
+    clock += 1_000;
+    await worker.tick();
+    saved = await server.agent.getTask("local-user", created.id);
+    assert.equal(saved.status, "succeeded");
+    assert.equal(saved.attempts, 8);
+    assert.equal(saved.runCount, 8);
+    assert.equal(saved.resumeCount, 5);
+    assert.equal(saved.retryCount, 2);
+    assert.equal("pendingClaimKind" in saved.state, false);
+
+    // `pendingClaimKind` must never leak into any worker execution state.
+    for (const st of observedStates) {
+      assert.equal("pendingClaimKind" in st, false);
+    }
+
+    // Verify runs history records accurate claimKind for every run.
+    const runs = (
+      await db.scan<{ taskId: string; startedAt: string; claimKind?: TaskClaimKind }>("runs")
+    )
+      .map((r) => r.value)
+      .filter((r) => r.taskId === created.id)
+      .sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+    assert.deepEqual(
+      runs.map((r) => r.claimKind),
+      ["initial", "resume", "resume", "resume", "resume", "schedule", "retry", "lease_recovery"],
+    );
+
+    // Dedupe key stays bound to monotonic `attempts`.
+    const card = formatHandoffCard(saved);
+    assert.equal(card?.dedupeKey, `handoff:${created.id}:succeeded:8`);
+  } finally {
+    await server.agent.stop();
+    await db.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("expired lease takeover and legacy tasks without new counters remain backward compatible", async () => {
+  const db = await createStore();
+  try {
+    let clock = Date.parse("2026-12-26T01:00:00.000Z");
+    const worker = new TaskWorker(db, async () => ({ status: "succeeded", result: "ok" }), {
+      now: () => clock,
+    });
+
+    // Legacy running task (no runCount/resumeCount/retryCount fields) with expired lease.
+    await db.put("owner", "tasks", {
+      ...task("legacy-expired"),
+      status: "running",
+      attempts: 3,
+      leaseId: "dead-lease",
+      leaseUntil: "2026-01-01T00:00:00.000Z",
+    });
+
+    // Legacy scheduled task (no new counter fields) due for continuation.
+    await db.put("owner", "tasks", {
+      ...task("legacy-scheduled"),
+      status: "scheduled",
+      attempts: 2,
+      nextRunAt: "2026-12-26T00:30:00.000Z",
+    });
+
+    clock += 1_000;
+    await worker.tick();
+
+    const expired = await db.get<AgentTask>("owner", "tasks", "legacy-expired");
+    assert.equal(expired?.status, "succeeded");
+    assert.equal(expired?.attempts, 4);
+    assert.equal(expired?.runCount, 4);
+    assert.equal(expired?.resumeCount, 0);
+    assert.equal(expired?.retryCount, 1);
+
+    const scheduled = await db.get<AgentTask>("owner", "tasks", "legacy-scheduled");
+    assert.equal(scheduled?.status, "succeeded");
+    assert.equal(scheduled?.attempts, 3);
+    assert.equal(scheduled?.runCount, 3);
+    assert.equal(scheduled?.resumeCount, 1);
+    assert.equal(scheduled?.retryCount, 0);
+
+    const runs = (await db.scan<{ taskId: string; claimKind?: TaskClaimKind }>("runs")).map(
+      (r) => r.value,
+    );
+    assert.equal(runs.find((r) => r.taskId === "legacy-expired")?.claimKind, "lease_recovery");
+    assert.equal(runs.find((r) => r.taskId === "legacy-scheduled")?.claimKind, "schedule");
+  } finally {
     await db.close();
   }
 });

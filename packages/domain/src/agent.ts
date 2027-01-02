@@ -47,6 +47,7 @@ export interface TaskStep {
   status: "pending" | "running" | "succeeded" | "failed" | "waiting";
   detail?: string;
 }
+export type TaskClaimKind = "initial" | "resume" | "schedule" | "retry" | "lease_recovery";
 export interface AgentTask {
   id: string;
   title: string;
@@ -64,7 +65,14 @@ export interface AgentTask {
   nextRunAt?: string;
   leaseId?: string | null;
   leaseUntil?: string | null;
+  /** Historical monotonic claim sequence (incremented on every worker claim; used by dedupe keys). */
   attempts: number;
+  /** Total number of times a worker has claimed and executed this task. */
+  runCount?: number;
+  /** Number of normal resumes and scheduled continuations (excludes retries and lease recovery). */
+  resumeCount?: number;
+  /** Number of abnormal retries (manual retry after failure, expired lease takeover, interrupted requeue). */
+  retryCount?: number;
   actionId?: string | null;
   result?: string;
   error?: string | null;

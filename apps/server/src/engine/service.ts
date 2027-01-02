@@ -138,12 +138,25 @@ export class AgentService {
       `interviews:${connection.id}`,
     );
     if (["scheduled", "paused", "cancelled", "failed"].includes(task.status)) {
+      const { pendingClaimKind: _prevClaim, ...cleanState } = task.state;
+      const hasRun = (task.runCount ?? task.attempts) > 0;
+      const pendingClaimKind = task.status === "failed" ? "retry" : hasRun ? "resume" : undefined;
       await this.db.compareAndSwap(
         owner,
         "tasks",
         task.id,
         { status: task.status, leaseId: task.leaseId ?? null },
-        { status: "queued", error: null, question: null, nextRunAt: null },
+        {
+          status: "queued",
+          error: null,
+          question: null,
+          nextRunAt: null,
+          ...(pendingClaimKind
+            ? { state: { ...cleanState, pendingClaimKind } }
+            : Object.hasOwn(task.state, "pendingClaimKind")
+              ? { state: cleanState }
+              : {}),
+        },
       );
       this.worker.wake();
     }
@@ -340,6 +353,9 @@ export class AgentService {
       createdAt: date(),
       updatedAt: date(),
       attempts: 0,
+      runCount: 0,
+      resumeCount: 0,
+      retryCount: 0,
       leaseId: null,
       leaseUntil: null,
       artifactIds: [],
@@ -417,6 +433,18 @@ export class AgentService {
           409,
         );
     }
+    const { pendingClaimKind: _prevClaim, ...cleanState } = task.state;
+    const nextPendingClaimKind =
+      action === "retry"
+        ? "retry"
+        : action === "resume" && (task.runCount ?? task.attempts) > 0
+          ? "resume"
+          : undefined;
+    const nextState = nextPendingClaimKind
+      ? { ...cleanState, pendingClaimKind: nextPendingClaimKind }
+      : Object.hasOwn(task.state, "pendingClaimKind")
+        ? cleanState
+        : undefined;
     const updated = await this.db.compareAndSwap<AgentTask>(
       owner,
       "tasks",
@@ -428,6 +456,7 @@ export class AgentService {
         leaseUntil: null,
         error: null,
         updatedAt: date(),
+        ...(nextState ? { state: nextState } : {}),
         result:
           action === "cancel"
             ? "Stopped by you."
@@ -477,7 +506,7 @@ export class AgentService {
     if (task.status !== "waiting_input")
       throw new AppError("This task is not waiting for input", 409);
     // Each run starts fresh, so keep every reply with its question, not just the latest.
-    const { answer: _latest, ...state } = task.state;
+    const { answer: _latest, pendingClaimKind: _prevClaim, ...state } = task.state;
     const answers = [
       ...taskAnswers(task.state),
       { ...(task.question ? { question: task.question } : {}), answer },
@@ -491,7 +520,7 @@ export class AgentService {
         status: "queued",
         question: null,
         input: { ...task.input, ...(fields ? { fields } : {}) },
-        state: { ...state, answers },
+        state: { ...state, answers, pendingClaimKind: "resume" },
         updatedAt: date(),
       },
     );
@@ -506,11 +535,12 @@ export class AgentService {
       return this.answer(owner, id, message);
     }
     if (task.status === "paused") {
-      const { answer: _latest, ...state } = task.state;
+      const { answer: _latest, pendingClaimKind: _prevClaim, ...state } = task.state;
       const answers = [
         ...taskAnswers(task.state),
         { question: "Parent steering instruction", answer: message },
       ];
+      const hasRun = (task.runCount ?? task.attempts) > 0;
       const next = await this.db.compareAndSwap<AgentTask>(
         owner,
         "tasks",
@@ -518,7 +548,7 @@ export class AgentService {
         { status: "paused" },
         {
           status: "queued",
-          state: { ...state, answers },
+          state: { ...state, answers, ...(hasRun ? { pendingClaimKind: "resume" } : {}) },
           updatedAt: date(),
         },
       );
@@ -606,6 +636,8 @@ export class AgentService {
     const task = await this.getTask(owner, monitor.taskId);
     if (task.status !== "paused") return null;
     if (task.state.resumingMonitor) {
+      const { pendingClaimKind: _prevClaim, ...cleanState } = task.state;
+      const hasRun = (task.runCount ?? task.attempts) > 0;
       const resumed = await this.db.compareAndSwap(
         owner,
         "tasks",
@@ -617,7 +649,13 @@ export class AgentService {
           leaseId: null,
           leaseUntil: null,
           error: null,
-          state: { ...task.state, resumingMonitor: false, failures: 0, notice: null },
+          state: {
+            ...cleanState,
+            resumingMonitor: false,
+            failures: 0,
+            notice: null,
+            ...(hasRun ? { pendingClaimKind: "resume" } : {}),
+          },
         },
       );
       if (resumed) this.worker.wake();
@@ -711,6 +749,8 @@ export class AgentService {
       if (!saved) break;
       monitorStatus = "active";
       this.worker.abort(task.id);
+      const { pendingClaimKind: _prevClaim, ...cleanState } = task.state;
+      const hasRun = (task.runCount ?? task.attempts) > 0;
       const queued = await this.db.compareAndSwap(
         owner,
         "tasks",
@@ -723,7 +763,12 @@ export class AgentService {
           leaseId: null,
           leaseUntil: null,
           error: null,
-          state: { ...task.state, failures: 0, notice: null },
+          state: {
+            ...cleanState,
+            failures: 0,
+            notice: null,
+            ...(hasRun ? { pendingClaimKind: "resume" } : {}),
+          },
         },
       );
       if (queued) {
@@ -980,7 +1025,7 @@ export class AgentService {
   ): Promise<Partial<AgentTask>> {
     await context.event(
       "status",
-      task.attempts === 1 ? "Started working" : "Resumed work",
+      (task.runCount ?? task.attempts) === 1 ? "Started working" : "Resumed work",
       task.prompt,
     );
     if (task.actionId) {

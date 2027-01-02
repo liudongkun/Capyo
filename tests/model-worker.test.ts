@@ -8,7 +8,9 @@ import { test } from "node:test";
 import { createApp } from "../apps/server/src/app.ts";
 import { createStore, type Store } from "../apps/server/src/db.ts";
 import { createDemoModel, demoModel } from "../apps/server/src/demo/model.ts";
-import type { AgentTask } from "../packages/domain/src/agent.ts";
+import { formatHandoffCard } from "../apps/server/src/engine/loop/subagents.ts";
+import { interviewDemoMail } from "../apps/server/src/interviews/demo.ts";
+import type { AgentTask, TaskClaimKind } from "../packages/domain/src/agent.ts";
 import type { ActionProposal } from "../packages/domain/src/index.ts";
 import { browserFixture } from "./helpers/browser.ts";
 import { fixture as computerFixture } from "./helpers/computer.ts";
@@ -494,6 +496,342 @@ test("aborting delegated read_web stops before page read and requeues the task",
     await server.agent.stop();
     browserWorker.closeAllConnections();
     await new Promise<void>((resolve) => browserWorker.close(() => resolve()));
+    await db.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("model worker exposes read_interviews to allowed roles, handles disconnected errors, and blocks researcher", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "openfuse-model-interviews-"));
+  const db = await createStore();
+  const calls: ({ name: string; arguments: object } | undefined)[] = [];
+  const { requests } = await modelFixture(t, (index) => calls[index]);
+  const server = await createApp(db, {
+    mode: "sample",
+    port: 8787,
+    host: "127.0.0.1",
+    publicUrl: "http://localhost:8787",
+    dataDir: directory,
+    agentBackend: "model",
+    model: "openai/fixture",
+    googleRedirectUri: "http://localhost:8787/api/google/callback",
+    allowedOrigins: [],
+  });
+  try {
+    const owner = "local-user";
+    await server.agent.interviews.ingest(
+      owner,
+      "sample-google",
+      [interviewDemoMail("invite")],
+      Date.parse("2026-11-23T12:00:00+08:00"),
+    );
+
+    const toolOutputs = (reqs: { body: string }[]) =>
+      reqs.flatMap((req) => {
+        const parsed = JSON.parse(req.body) as {
+          input?: { type?: string; output?: string }[];
+        };
+        return (parsed.input ?? [])
+          .filter((item) => item.type === "function_call_output" && typeof item.output === "string")
+          .map((item) => JSON.parse(item.output as string) as Record<string, unknown>);
+      });
+
+    // 1. Allowed role (`coordinator`) can read reconciled interviews.
+    calls.splice(
+      0,
+      calls.length,
+      { name: "read_interviews", arguments: {} },
+      { name: "finish_task", arguments: { summary: "Reviewed interview schedule." } },
+    );
+    const coordTask = await server.agent.createTask(owner, {
+      prompt: "Check upcoming interviews before delegating",
+      input: { profile: "coordinator" },
+    });
+    await server.agent.worker.tick();
+    const coordDone = await server.agent.getTask(owner, coordTask.id);
+    assert.equal(coordDone.status, "succeeded", coordDone.error ?? coordDone.question);
+    const coordWorkerReqs = requests.filter(
+      (req) => !req.body.includes("main-brain handoff reviewer"),
+    );
+    assert.ok(coordWorkerReqs[0].body.includes('"name":"read_interviews"'));
+    assert.ok(
+      toolOutputs(coordWorkerReqs).some((out) => JSON.stringify(out).includes("星河科技")),
+      "coordinator should receive interview summary from read_interviews",
+    );
+
+    // 2. Public-web role (`researcher`) is deterministically blocked from read_interviews.
+    requests.length = 0;
+    calls.splice(
+      0,
+      calls.length,
+      { name: "read_interviews", arguments: {} },
+      {
+        name: "finish_task",
+        arguments: {
+          summary: "Public research only.",
+          evidence: ["https://example.com/public-doc"],
+        },
+      },
+    );
+    const researcherTask = await server.agent.createTask(owner, {
+      prompt: "Research public docs",
+      input: { profile: "researcher" },
+    });
+    await server.agent.worker.tick();
+    const researcherDone = await server.agent.getTask(owner, researcherTask.id);
+    assert.equal(
+      researcherDone.status,
+      "succeeded",
+      researcherDone.error ?? researcherDone.question,
+    );
+    const researcherWorkerReqs = requests.filter(
+      (req) => !req.body.includes("main-brain handoff reviewer"),
+    );
+    const researcherOutputs = toolOutputs(researcherWorkerReqs);
+    assert.ok(
+      researcherOutputs.some((out) => out.intercepted === true && out.permissionDenied === true),
+      "researcher call to read_interviews must be intercepted with permissionDenied",
+    );
+    assert.ok(
+      researcherOutputs.every((out) => !JSON.stringify(out).includes("星河科技")),
+      "private interview data must never leak to researcher via read_interviews",
+    );
+
+    // 3. When Google is disconnected, read_interviews returns a tool error object without crashing the task.
+    await db.put(owner, "settings", { id: "google", enabled: false });
+    requests.length = 0;
+    calls.splice(
+      0,
+      calls.length,
+      { name: "read_interviews", arguments: {} },
+      { name: "finish_task", arguments: { summary: "Google is not connected yet." } },
+    );
+    const disconnectedTask = await server.agent.createTask(owner, {
+      prompt: "Check interviews",
+      input: { profile: "schedule" },
+    });
+    await server.agent.worker.tick();
+    const disconnectedDone = await server.agent.getTask(owner, disconnectedTask.id);
+    assert.equal(
+      disconnectedDone.status,
+      "succeeded",
+      disconnectedDone.error ?? disconnectedDone.question,
+    );
+    const disconnectedWorkerReqs = requests.filter(
+      (req) => !req.body.includes("main-brain handoff reviewer"),
+    );
+    assert.ok(
+      toolOutputs(disconnectedWorkerReqs).some(
+        (out) =>
+          typeof out.error === "string" &&
+          out.error.includes("Connect Google before tracking interview mail"),
+      ),
+      "disconnected error should be returned to model as tool error payload",
+    );
+  } finally {
+    await server.agent.stop();
+    await db.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("model worker browse_web shares task browser session with read_web, caps 30k chars, isolates chat browser, and hides when unconfigured", async (t) => {
+  let currentUrl = "https://example.com/long";
+  const sessionIds = new Set<string>();
+  const longText = "A".repeat(35_000);
+  const browser = await browserFixture(t, (path, body) => {
+    if (path === "/sessions") {
+      const id = String(body.id);
+      currentUrl = String(body.url);
+      sessionIds.add(id);
+      return {
+        data: {
+          id,
+          title: currentUrl,
+          url: currentUrl,
+          status: "active",
+          updatedAt: new Date().toISOString(),
+        },
+      };
+    }
+    if (path.endsWith("/read")) {
+      return {
+        data: {
+          url: currentUrl,
+          title: currentUrl.endsWith("/long") ? "Long Source" : "Follow-up Source",
+          text: currentUrl.endsWith("/long") ? longText : "Short follow-up content",
+          truncated: false,
+        },
+      };
+    }
+    throw new Error(`Unexpected browser path: ${path}`);
+  });
+  const calls: ({ name: string; arguments: object } | undefined)[] = [
+    { name: "browse_web", arguments: { url: "https://example.com/long" } },
+    { name: "read_web", arguments: { url: "https://example.com/second" } },
+    { name: "finish_task", arguments: { summary: "Observed both pages." } },
+  ];
+  const { requests } = await modelFixture(t, (index) => calls[index]);
+  const app = await createApp(browser.db, {
+    ...browser.config,
+    agentBackend: "model",
+    model: "openai/fixture",
+  });
+  t.after(() => app.agent.stop());
+
+  const task = await app.agent.createTask("local-user", {
+    prompt: "Inspect two public pages",
+    input: { profile: "schedule" },
+  });
+  await app.agent.worker.tick();
+
+  const saved = await app.agent.getTask("local-user", task.id);
+  assert.equal(saved.status, "succeeded", saved.error ?? saved.question);
+  assert.equal(sessionIds.size, 1, "browse_web and read_web must reuse one task-level session");
+  assert.equal(typeof saved.state.browserId, "string");
+  assert.equal(
+    (await browser.db.list("local-user", "chat-browsers")).length,
+    0,
+    "worker browse_web must never touch main-chat thread browser sessions",
+  );
+  const webEvidence = saved.evidence.filter((e) => e.kind === "web");
+  assert.deepEqual(
+    webEvidence.map((e) => e.url),
+    ["https://example.com/long", "https://example.com/second"],
+  );
+  assert.ok(requests[0].body.includes('"name":"browse_web"'));
+  assert.ok(requests[0].body.includes('"name":"read_web"'));
+  const longPageOutput = requests
+    .flatMap((req) => {
+      const parsed = JSON.parse(req.body) as {
+        input?: { type?: string; output?: string }[];
+      };
+      return (parsed.input ?? [])
+        .filter((item) => item.type === "function_call_output" && typeof item.output === "string")
+        .map((item) => JSON.parse(item.output as string) as Record<string, unknown>);
+    })
+    .find((out) => out.url === "https://example.com/long");
+  assert.ok(longPageOutput, "browse_web tool output should be sent back to model");
+  assert.equal(longPageOutput.truncated, true);
+  assert.equal(typeof longPageOutput.text, "string");
+  assert.equal((longPageOutput.text as string).length, 30_000);
+
+  // When browser worker is not configured, neither browse_web nor read_web is exposed.
+  const noBrowserDir = await mkdtemp(join(tmpdir(), "openfuse-model-no-browser-"));
+  const noBrowserDb = await createStore();
+  const noBrowserApp = await createApp(noBrowserDb, {
+    mode: "sample",
+    port: 8787,
+    host: "127.0.0.1",
+    publicUrl: "http://localhost:8787",
+    dataDir: noBrowserDir,
+    agentBackend: "model",
+    model: "openai/fixture",
+    googleRedirectUri: "http://localhost:8787/api/google/callback",
+    allowedOrigins: [],
+  });
+  try {
+    requests.length = 0;
+    calls.splice(0, calls.length, {
+      name: "finish_task",
+      arguments: { summary: "No browser available." },
+    });
+    const t2 = await noBrowserApp.agent.createTask("local-user", {
+      prompt: "Check web",
+    });
+    await noBrowserApp.agent.worker.tick();
+    assert.equal((await noBrowserApp.agent.getTask("local-user", t2.id)).status, "succeeded");
+    assert.ok(!requests[0].body.includes('"name":"browse_web"'));
+    assert.ok(!requests[0].body.includes('"name":"read_web"'));
+  } finally {
+    await noBrowserApp.agent.stop();
+    await noBrowserDb.close();
+    await rm(noBrowserDir, { recursive: true, force: true });
+  }
+});
+
+test("model worker keeps priorState free of pendingClaimKind across resume and manual retry", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "openfuse-model-claim-kinds-"));
+  const db = await createStore();
+  let calls: ({ name: string; arguments: object } | undefined)[] = [
+    { name: "ask_user", arguments: { question: "Which date works?" } },
+  ];
+  const { requests } = await modelFixture(t, (index) => calls[index]);
+  const server = await createApp(db, {
+    mode: "sample",
+    port: 8787,
+    host: "127.0.0.1",
+    publicUrl: "http://localhost:8787",
+    dataDir: directory,
+    agentBackend: "model",
+    model: "openai/fixture",
+    googleRedirectUri: "http://localhost:8787/api/google/callback",
+    allowedOrigins: [],
+  });
+  try {
+    const owner = "local-user";
+    const task = await server.agent.createTask(owner, { prompt: "Coordinate a meeting" });
+    await server.agent.worker.tick();
+    let saved = await server.agent.getTask(owner, task.id);
+    assert.equal(saved.status, "waiting_input");
+    assert.equal(saved.attempts, 1);
+    assert.equal(saved.runCount, 1);
+    assert.equal(saved.resumeCount, 0);
+    assert.equal(saved.retryCount, 0);
+
+    // Normal answer resume: resumeCount increments, retryCount stays 0, priorState has no pendingClaimKind.
+    requests.length = 0;
+    calls = [{ name: "finish_task", arguments: { summary: "Coordinated for Tuesday." } }];
+    await server.agent.answer(owner, task.id, "Tuesday afternoon");
+    await server.agent.worker.tick();
+    saved = await server.agent.getTask(owner, task.id);
+    assert.equal(saved.status, "succeeded", saved.error ?? saved.question);
+    assert.equal(saved.attempts, 2);
+    assert.equal(saved.runCount, 2);
+    assert.equal(saved.resumeCount, 1);
+    assert.equal(saved.retryCount, 0);
+    assert.ok(
+      requests.every((req) => !req.body.includes("pendingClaimKind")),
+      "pendingClaimKind must not leak into model priorState",
+    );
+
+    // Simulate failed state then manual retry: retryCount increments to 1 and dedupeKey follows attempts.
+    await db.compareAndSwap(
+      owner,
+      "tasks",
+      task.id,
+      { status: "succeeded" },
+      { status: "failed", error: "Temporary failure" },
+    );
+    requests.length = 0;
+    calls = [{ name: "finish_task", arguments: { summary: "Recovered on manual retry." } }];
+    await server.agent.control(owner, task.id, "retry");
+    await server.agent.worker.tick();
+    saved = await server.agent.getTask(owner, task.id);
+    assert.equal(saved.status, "succeeded", saved.error ?? saved.question);
+    assert.equal(saved.attempts, 3);
+    assert.equal(saved.runCount, 3);
+    assert.equal(saved.resumeCount, 1);
+    assert.equal(saved.retryCount, 1);
+    assert.equal("pendingClaimKind" in saved.state, false);
+    assert.ok(
+      requests.every((req) => !req.body.includes("pendingClaimKind")),
+      "pendingClaimKind must not leak into model priorState on retry",
+    );
+    assert.equal(formatHandoffCard(saved)?.dedupeKey, `handoff:${task.id}:succeeded:3`);
+
+    const runs = (
+      await db.scan<{ taskId: string; startedAt: string; claimKind?: TaskClaimKind }>("runs")
+    )
+      .map((r) => r.value)
+      .filter((r) => r.taskId === task.id)
+      .sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+    assert.deepEqual(
+      runs.map((r) => r.claimKind),
+      ["initial", "resume", "retry"],
+    );
+  } finally {
+    await server.agent.stop();
     await db.close();
     await rm(directory, { recursive: true, force: true });
   }

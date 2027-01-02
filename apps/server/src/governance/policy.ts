@@ -123,6 +123,15 @@ export const toolPermissionPolicies: readonly ToolPolicyEntry[] = [
     description: "Inspect a public webpage in the isolated browser worker",
   },
   {
+    name: "read_web",
+    tier: "read_only",
+    requiresApproval: false,
+    requiresVersionCheck: false,
+    idempotent: true,
+    allowedSurfaces: ["worker"],
+    description: "Inspect a public webpage in the task-scoped agent browser",
+  },
+  {
     name: "remember_fact",
     tier: "local_write",
     requiresApproval: false,

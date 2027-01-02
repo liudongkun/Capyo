@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { AgentTask, RunEvent } from "../../../../packages/domain/src/agent.ts";
+import type { AgentTask, RunEvent, TaskClaimKind } from "../../../../packages/domain/src/agent.ts";
 import type { Store } from "../db.ts";
 import { backgroundFailure } from "../log.ts";
 
@@ -205,17 +205,57 @@ export class TaskWorker {
     if (this.stopping) return;
     const leaseId = randomUUID(),
       leaseMs = this.options.leaseMs ?? 60000;
+    const rawPending = previous.state?.pendingClaimKind;
+    const pendingClaimKind =
+      rawPending === "resume" || rawPending === "retry" || rawPending === "lease_recovery"
+        ? rawPending
+        : undefined;
+    const previousRunCount =
+      typeof previous.runCount === "number" ? previous.runCount : previous.attempts;
+    const previousResumeCount = typeof previous.resumeCount === "number" ? previous.resumeCount : 0;
+    const previousRetryCount = typeof previous.retryCount === "number" ? previous.retryCount : 0;
+    const claimKind: TaskClaimKind =
+      previous.status === "running"
+        ? "lease_recovery"
+        : pendingClaimKind
+          ? pendingClaimKind
+          : previous.status === "waiting_approval"
+            ? "resume"
+            : previous.status === "scheduled"
+              ? previousRunCount === 0
+                ? "initial"
+                : "schedule"
+              : previousRunCount === 0
+                ? "initial"
+                : "resume";
+    const isRetryClaim = claimKind === "retry" || claimKind === "lease_recovery";
+    const isResumeClaim = claimKind === "resume" || claimKind === "schedule";
+    const hasPendingKey =
+      previous.state != null && Object.hasOwn(previous.state, "pendingClaimKind");
+    const cleanState = hasPendingKey
+      ? (() => {
+          const { pendingClaimKind: _consumed, ...rest } = previous.state;
+          return rest;
+        })()
+      : undefined;
     const expected: Record<string, unknown> = {
       status: previous.status,
       leaseId: previous.leaseId ?? null,
     };
     if (previous.status === "running") expected.leaseUntil = previous.leaseUntil;
+    if (hasPendingKey && previous.state.pendingClaimKind !== undefined) {
+      expected.state = { pendingClaimKind: previous.state.pendingClaimKind };
+    }
     let task = await this.db.compareAndSwap<AgentTask>(owner, "tasks", previous.id, expected, {
       status: "running",
       leaseId,
       leaseUntil: new Date(this.now() + leaseMs).toISOString(),
       updatedAt: new Date(this.now()).toISOString(),
       attempts: previous.attempts + 1,
+      runCount: previousRunCount + 1,
+      resumeCount: previousResumeCount + (isResumeClaim ? 1 : 0),
+      retryCount: previousRetryCount + (isRetryClaim ? 1 : 0),
+      ...(cleanState ? { state: cleanState } : {}),
     });
     if (!task) return;
     const controller = new AbortController();
@@ -274,6 +314,7 @@ export class TaskWorker {
         taskId,
         startedAt,
         status: "running",
+        claimKind,
       });
       const result = await this.execute(owner, task, {
         signal: controller.signal,
@@ -288,15 +329,26 @@ export class TaskWorker {
         startedAt,
         finishedAt: new Date(this.now()).toISOString(),
         status: result.status ?? task.status,
+        claimKind,
       });
     } catch (error) {
       if (error instanceof LostLeaseError || controller.signal.aborted) {
+        const current = await this.db.get<AgentTask>(owner, "tasks", taskId);
+        const baseState =
+          current?.leaseId === leaseId && current.status === "running" ? current.state : task.state;
+        const { pendingClaimKind: _prevClaim, ...cleanBaseState } = baseState ?? {};
         await this.db.compareAndSwap(
           owner,
           "tasks",
           taskId,
           { leaseId, status: "running" },
-          { status: "queued", leaseId: null, leaseUntil: null },
+          {
+            status: "queued",
+            leaseId: null,
+            leaseUntil: null,
+            state: { ...cleanBaseState, pendingClaimKind: "lease_recovery" },
+            updatedAt: new Date(this.now()).toISOString(),
+          },
         );
       } else {
         const detail = error instanceof Error ? error.message : "Task execution failed";
