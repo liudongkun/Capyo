@@ -78,6 +78,48 @@ export interface Config {
   resourceLockTtlMs?: number;
   operationExecLeaseMs?: number;
   budgetDefaultMaxRetries?: number;
+  agentKernelEntries?: AgentKernelEntry[];
+}
+
+export type AgentKernelEntry = "chat" | "task" | "schedule" | "review";
+
+export const ALL_AGENT_KERNEL_ENTRIES: readonly AgentKernelEntry[] = [
+  "chat",
+  "task",
+  "schedule",
+  "review",
+];
+
+export function parseAgentKernelEntries(raw?: string): AgentKernelEntry[] {
+  const trimmed = raw?.trim().toLowerCase();
+  if (!trimmed || trimmed === "all" || trimmed === "on" || trimmed === "true") {
+    return [...ALL_AGENT_KERNEL_ENTRIES];
+  }
+  if (trimmed === "off" || trimmed === "none" || trimmed === "false") {
+    return [];
+  }
+  const entries: AgentKernelEntry[] = [];
+  for (const part of trimmed.split(",")) {
+    const item = part.trim();
+    if (!item) continue;
+    if (!ALL_AGENT_KERNEL_ENTRIES.includes(item as AgentKernelEntry)) {
+      throw new Error(
+        `AGENT_KERNEL_ENTRIES contains unknown entry "${item}". Allowed: ${ALL_AGENT_KERNEL_ENTRIES.join(", ")}, or "off".`,
+      );
+    }
+    if (!entries.includes(item as AgentKernelEntry)) {
+      entries.push(item as AgentKernelEntry);
+    }
+  }
+  return entries;
+}
+
+export function isAgentKernelEnabled(
+  config: Pick<Config, "agentKernelEntries">,
+  entry: AgentKernelEntry,
+): boolean {
+  if (config.agentKernelEntries === undefined) return true;
+  return config.agentKernelEntries.includes(entry);
 }
 
 export type ComputerProvider = "docker" | "e2b-desktop";
@@ -238,6 +280,7 @@ export function readConfig(): Config {
     resourceLockTtlMs: positiveIntEnv("RESOURCE_LOCK_TTL_MS", 30_000),
     operationExecLeaseMs: positiveIntEnv("OPERATION_EXEC_LEASE_MS", 60_000),
     budgetDefaultMaxRetries: nonNegativeIntEnv("BUDGET_DEFAULT_MAX_RETRIES", 3),
+    agentKernelEntries: parseAgentKernelEntries(process.env.AGENT_KERNEL_ENTRIES),
   };
   if (
     mode === "live" &&

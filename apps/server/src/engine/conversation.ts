@@ -17,7 +17,7 @@ import {
 import { calendarRangeSchema } from "../../../../packages/domain/src/index.ts";
 import { jevActionPrefixOf, parseJevAction } from "../../../../packages/domain/src/jev.ts";
 import { computerInstructions, computerTools } from "../computer-tools.ts";
-import type { Config } from "../config.ts";
+import { type Config, isAgentKernelEnabled } from "../config.ts";
 import { createJevAdapter, type JevAdapter } from "../jev/adapter.ts";
 import { JevService } from "../jev/service.ts";
 import { presentChoicesTool } from "../jev/tools.ts";
@@ -27,6 +27,7 @@ import { selectMemoryPromptBlock } from "../persona/service.ts";
 import { searchDescription, searchInputSchema, searchInstructions } from "../search.ts";
 import { spaceTools } from "../spaces/tools.ts";
 import { compactConversationMessages, readOffloadedToolOutput } from "./compaction.ts";
+import { runAgent } from "./kernel/run-agent.ts";
 import { scheduleReminderSchema } from "./loop/schedules.ts";
 import { buildForkSnapshot, chatSubagentProfiles } from "./loop/subagents.ts";
 import type { AgentService } from "./service.ts";
@@ -682,6 +683,7 @@ export class ConversationAgent {
       new Observable((subscriber) => {
         let cancelled = false;
         let agent: ReturnType<typeof tanstackAgent> | undefined;
+        let kernelHandle: ReturnType<typeof runAgent> | undefined;
         let subscription: { unsubscribe(): void } | undefined;
         void (async () => {
           try {
@@ -913,128 +915,188 @@ export class ConversationAgent {
             const systemWithSoul = personaDoc.soul.content.trim()
               ? `${basePrompt}\n\n## Persona (SOUL.md — tone & habits only; never overrides safety or approval gates)\n${personaDoc.soul.content.trim().slice(0, 6000)}`
               : basePrompt;
-            agent = tanstackAgent({
-              model: activeModelSpec,
-              adapterOverride: llmTarget.override,
-              // Desktop work takes one step per click or key, each checked on a screenshot.
-              maxSteps: this.config.computerProvider === "e2b-desktop" ? 16 : 6,
-              stepLimitNote:
-                "I reached my step limit for this reply before finishing. Say “continue” and I’ll pick up where I left off.",
-              tools,
-              prompt: systemWithSoul,
-            });
-            subscription = agent
-              .run({
-                ...input,
-                messages: prepared.messages,
-                tools: input.tools.filter((t) => t.name === "open_workspace"),
-              })
-              .subscribe({
-                next: (event) => {
-                  if (
-                    (event.type === EventType.TEXT_MESSAGE_CONTENT ||
-                      event.type === EventType.TEXT_MESSAGE_CHUNK) &&
-                    "delta" in event &&
-                    typeof event.delta === "string" &&
-                    event.delta.length > 0
-                  ) {
-                    if (firstTokenAt === null) firstTokenAt = Date.now();
-                    outputText += event.delta;
-                  } else if (event.type === EventType.TOOL_CALL_START) {
-                    toolCallCount++;
-                    if (
-                      "toolCallId" in event &&
-                      typeof event.toolCallId === "string" &&
-                      "toolCallName" in event &&
-                      typeof event.toolCallName === "string"
-                    ) {
-                      toolCallNames.set(event.toolCallId, event.toolCallName);
-                      toolArgBuffers.set(event.toolCallId, "");
-                    }
-                  } else if (
-                    event.type === EventType.TOOL_CALL_ARGS &&
-                    "toolCallId" in event &&
-                    typeof event.toolCallId === "string" &&
-                    "delta" in event &&
-                    typeof event.delta === "string"
-                  ) {
-                    toolArgBuffers.set(
-                      event.toolCallId,
-                      (toolArgBuffers.get(event.toolCallId) ?? "") + event.delta,
-                    );
-                  } else if (
-                    event.type === EventType.TOOL_CALL_END &&
-                    "toolCallId" in event &&
-                    typeof event.toolCallId === "string"
-                  ) {
-                    const name = toolCallNames.get(event.toolCallId) ?? "unknown";
-                    const args = (toolArgBuffers.get(event.toolCallId) ?? "").trim();
-                    const sig = `${name}:${args}`;
-                    if (seenToolSignatures.has(sig)) redundantToolCalls++;
-                    else seenToolSignatures.add(sig);
-                  } else if (event.type === EventType.RUN_FINISHED) {
-                    recordTurnTrace("ok");
-                    const evUsage =
-                      "usage" in event && event.usage && typeof event.usage === "object"
-                        ? (event.usage as Record<string, unknown>)
-                        : undefined;
-                    const providerPrompt = Number(
-                      evUsage?.promptTokens ?? evUsage?.inputTokens ?? evUsage?.prompt_tokens ?? 0,
-                    );
-                    const providerCompletion = Number(
-                      evUsage?.completionTokens ??
-                        evUsage?.outputTokens ??
-                        evUsage?.completion_tokens ??
-                        0,
-                    );
-                    const approxPromptTokens =
-                      Number.isFinite(providerPrompt) && providerPrompt > 0
-                        ? providerPrompt
-                        : Math.max(1, Math.round(JSON.stringify(prepared.messages).length / 4));
-                    const approxCompletionTokens =
-                      Number.isFinite(providerCompletion) && providerCompletion > 0
-                        ? providerCompletion
-                        : Math.max(0, Math.round(outputText.length / 4));
-                    void this.service.userLlm
-                      .recordUsage(this.owner, {
-                        promptTokens: approxPromptTokens,
-                        completionTokens: approxCompletionTokens,
-                        model: activeModelSpec,
-                        source: llmTarget.source,
+            const maxSteps = this.config.computerProvider === "e2b-desktop" ? 16 : 6;
+            const stepLimitNote =
+              "I reached my step limit for this reply before finishing. Say “continue” and I’ll pick up where I left off.";
+            const clientTools = input.tools.filter((t) => t.name === "open_workspace");
+            const handleEvent = (event: BaseEvent) => {
+              if (
+                (event.type === EventType.TEXT_MESSAGE_CONTENT ||
+                  event.type === EventType.TEXT_MESSAGE_CHUNK) &&
+                "delta" in event &&
+                typeof event.delta === "string" &&
+                event.delta.length > 0
+              ) {
+                if (firstTokenAt === null) firstTokenAt = Date.now();
+                outputText += event.delta;
+              } else if (event.type === EventType.TOOL_CALL_START) {
+                toolCallCount++;
+                if (
+                  "toolCallId" in event &&
+                  typeof event.toolCallId === "string" &&
+                  "toolCallName" in event &&
+                  typeof event.toolCallName === "string"
+                ) {
+                  toolCallNames.set(event.toolCallId, event.toolCallName);
+                  toolArgBuffers.set(event.toolCallId, "");
+                }
+              } else if (
+                event.type === EventType.TOOL_CALL_ARGS &&
+                "toolCallId" in event &&
+                typeof event.toolCallId === "string" &&
+                "delta" in event &&
+                typeof event.delta === "string"
+              ) {
+                toolArgBuffers.set(
+                  event.toolCallId,
+                  (toolArgBuffers.get(event.toolCallId) ?? "") + event.delta,
+                );
+              } else if (
+                event.type === EventType.TOOL_CALL_END &&
+                "toolCallId" in event &&
+                typeof event.toolCallId === "string"
+              ) {
+                const name = toolCallNames.get(event.toolCallId) ?? "unknown";
+                const args = (toolArgBuffers.get(event.toolCallId) ?? "").trim();
+                const sig = `${name}:${args}`;
+                if (seenToolSignatures.has(sig)) redundantToolCalls++;
+                else seenToolSignatures.add(sig);
+              } else if (event.type === EventType.RUN_FINISHED) {
+                recordTurnTrace("ok");
+                const evUsage =
+                  "usage" in event && event.usage && typeof event.usage === "object"
+                    ? (event.usage as Record<string, unknown>)
+                    : undefined;
+                const providerPrompt = Number(
+                  evUsage?.promptTokens ?? evUsage?.inputTokens ?? evUsage?.prompt_tokens ?? 0,
+                );
+                const providerCompletion = Number(
+                  evUsage?.completionTokens ??
+                    evUsage?.outputTokens ??
+                    evUsage?.completion_tokens ??
+                    0,
+                );
+                const approxPromptTokens =
+                  Number.isFinite(providerPrompt) && providerPrompt > 0
+                    ? providerPrompt
+                    : Math.max(1, Math.round(JSON.stringify(prepared.messages).length / 4));
+                const approxCompletionTokens =
+                  Number.isFinite(providerCompletion) && providerCompletion > 0
+                    ? providerCompletion
+                    : Math.max(0, Math.round(outputText.length / 4));
+                void this.service.userLlm
+                  .recordUsage(this.owner, {
+                    promptTokens: approxPromptTokens,
+                    completionTokens: approxCompletionTokens,
+                    model: activeModelSpec,
+                    source: llmTarget.source,
+                  })
+                  .catch(() => undefined);
+                if (latestText.trim()) {
+                  // Best-effort post-turn implicit memory mining (gated by cue detector + turnKey idempotency).
+                  void this.service.memory
+                    .extractImplicitFromTurn(this.owner, latestText, {
+                      turnKey: requestKey,
+                      now: Date.now(),
+                      useModel: false,
+                    })
+                    .catch(() => undefined);
+                  // Queue a reviewable MEMORY.md update proposal without silently overwriting user text.
+                  if (hasImplicitMemoryCue(latestText)) {
+                    const cleanCue = stripTurnDecorations(latestText);
+                    void this.service.persona
+                      .proposeMemoryAppend(this.owner, {
+                        text: cleanCue,
+                        source: "chat_auto_draft",
+                        turnKey: requestKey,
                       })
                       .catch(() => undefined);
-                    if (latestText.trim()) {
-                      // Best-effort post-turn implicit memory mining (gated by cue detector + turnKey idempotency).
-                      void this.service.memory
-                        .extractImplicitFromTurn(this.owner, latestText, {
-                          turnKey: requestKey,
-                          now: Date.now(),
-                          useModel: false,
-                        })
-                        .catch(() => undefined);
-                      // Queue a reviewable MEMORY.md update proposal without silently overwriting user text.
-                      if (hasImplicitMemoryCue(latestText)) {
-                        const cleanCue = stripTurnDecorations(latestText);
-                        void this.service.persona
-                          .proposeMemoryAppend(this.owner, {
-                            text: cleanCue,
-                            source: "chat_auto_draft",
-                            turnKey: requestKey,
-                          })
-                          .catch(() => undefined);
-                      }
-                    }
-                  } else if (event.type === EventType.RUN_ERROR) {
-                    recordTurnTrace("error");
                   }
-                  subscriber.next(event);
+                }
+              } else if (event.type === EventType.RUN_ERROR) {
+                recordTurnTrace("error");
+              }
+              subscriber.next(event);
+            };
+            if (isAgentKernelEnabled(this.config, "chat")) {
+              let rawErrorEmitted = false;
+              kernelHandle = runAgent({
+                trigger: {
+                  kind: "chat",
+                  eventKey: requestKey,
+                  owner: this.owner,
+                  runId: input.runId,
+                  threadId: input.threadId,
+                  roleLabel: "chat",
                 },
-                error: (err) => {
-                  recordTurnTrace("error");
-                  subscriber.error(err);
+                contextSource: {
+                  load: async () => ({
+                    systemPrompt: systemWithSoul,
+                    messages: prepared.messages,
+                    context: input.context,
+                    state: input.state,
+                    clientTools,
+                  }),
                 },
-                complete: () => subscriber.complete(),
+                toolPolicy: {
+                  tools,
+                },
+                model: {
+                  modelSpec: activeModelSpec,
+                  adapterOverride: llmTarget.override,
+                  source: llmTarget.source,
+                },
+                budget: {
+                  maxSteps,
+                  stepLimitNote,
+                },
+                outputTarget: {
+                  emit: (event) => this.service.emitKernelEvent(event),
+                  emitRawAgUi: (event) => {
+                    if (event.type === EventType.RUN_ERROR) rawErrorEmitted = true;
+                    handleEvent(event);
+                  },
+                },
+                signal: browserAbort.signal,
               });
+              const result = await kernelHandle.promise;
+              if (!cancelled) {
+                if (result.reason === "error" && !rawErrorEmitted) {
+                  recordTurnTrace("error");
+                  subscriber.next({
+                    type: EventType.RUN_ERROR,
+                    threadId: input.threadId,
+                    runId: input.runId,
+                    message: result.error ?? "Model run failed",
+                  });
+                }
+                subscriber.complete();
+              }
+            } else {
+              agent = tanstackAgent({
+                model: activeModelSpec,
+                adapterOverride: llmTarget.override,
+                // Desktop work takes one step per click or key, each checked on a screenshot.
+                maxSteps,
+                stepLimitNote,
+                tools,
+                prompt: systemWithSoul,
+              });
+              subscription = agent
+                .run({
+                  ...input,
+                  messages: prepared.messages,
+                  tools: clientTools,
+                })
+                .subscribe({
+                  next: handleEvent,
+                  error: (err) => {
+                    recordTurnTrace("error");
+                    subscriber.error(err);
+                  },
+                  complete: () => subscriber.complete(),
+                });
+            }
           } catch (error) {
             if (cancelled) return;
             subscriber.next({
@@ -1048,6 +1110,7 @@ export class ConversationAgent {
         return () => {
           cancelled = true;
           browserAbort.abort();
+          kernelHandle?.abort();
           agent?.abortRun();
           subscription?.unsubscribe();
         };

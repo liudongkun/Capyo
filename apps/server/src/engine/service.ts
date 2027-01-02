@@ -31,7 +31,7 @@ import {
 import type { ActionService } from "../actions.ts";
 import type { BrowserService } from "../browser.ts";
 import { ComputerService } from "../computer.ts";
-import type { Config } from "../config.ts";
+import { type Config, isAgentKernelEnabled } from "../config.ts";
 import type { Store } from "../db.ts";
 import { AppError } from "../errors.ts";
 import { EvalService } from "../evals/service.ts";
@@ -50,6 +50,8 @@ import { ThreadService } from "../threads.ts";
 import { WikiService } from "../wiki/service.ts";
 import type { WorkspaceService } from "../workspace.ts";
 import { analyzeSpending } from "./finance.ts";
+import { runAgent } from "./kernel/run-agent.ts";
+import type { AgentKernelEvent } from "./kernel/types.ts";
 import {
   buildScheduleSpec,
   type ScheduleReminderInput,
@@ -112,6 +114,23 @@ export class AgentService {
   readonly budget: BudgetLedgerService;
   private maintenance?: ReturnType<typeof setInterval>;
   private refreshing = false;
+  private readonly kernelListeners = new Set<(event: AgentKernelEvent) => void>();
+  onKernelEvent(listener: (event: AgentKernelEvent) => void): () => void {
+    this.kernelListeners.add(listener);
+    return () => {
+      this.kernelListeners.delete(listener);
+    };
+  }
+  emitKernelEvent(event: AgentKernelEvent): void {
+    if (!this.kernelListeners.size) return;
+    for (const listener of this.kernelListeners) {
+      try {
+        listener(event);
+      } catch {
+        // Observer exceptions must never interrupt agent execution.
+      }
+    }
+  }
   constructor(
     readonly db: Store,
     readonly config: Config,
@@ -1583,71 +1602,129 @@ export class AgentService {
         execute: async () => this.interviews.summary(owner),
       }),
     ];
-    const reviewer = tanstackAgent({
-      model: llmTarget.modelSpec,
-      adapterOverride: llmTarget.override,
-      maxSteps: 3,
-      tools: readOnlyTools,
-      allowedTools: new Set(readOnlyTools.map((t) => t.name)),
-      roleLabel: "handoff_reviewer",
-      prompt:
-        "You are Capyo's main-brain handoff reviewer. Verify background task reports against current conversation and state before informing the user. Read-only: never claim you executed external writes or spawned tasks.",
-    });
+    const reviewSystemPrompt =
+      "You are Capyo's main-brain handoff reviewer. Verify background task reports against current conversation and state before informing the user. Read-only: never claim you executed external writes or spawned tasks.";
     let text = "";
     let runError: string | undefined;
     let lastUsage: Record<string, unknown> | undefined;
-    await new Promise<void>((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        reviewer.abortRun();
-        reject(new Error("Handoff review timed out"));
-      }, 25_000);
-      reviewer
-        .run({
-          threadId: `review:${task.id}`,
+    let kernelUsage: { promptTokens: number; completionTokens: number } | undefined;
+    if (isAgentKernelEnabled(this.config, "review")) {
+      const handle = runAgent({
+        trigger: {
+          kind: "handoff_review",
+          eventKey: reviewKey,
+          owner,
           runId: randomUUID(),
-          messages: [{ id: randomUUID(), role: "user", content: reviewPrompt }],
-          state: {},
-          tools: [],
-          context: [],
-          forwardedProps: {},
-        })
-        .subscribe({
-          next: (event) => {
-            if (
-              (event.type === EventType.TEXT_MESSAGE_CHUNK ||
-                event.type === EventType.TEXT_MESSAGE_CONTENT) &&
-              "delta" in event &&
-              typeof event.delta === "string"
-            ) {
-              text += event.delta;
-            }
-            if (
-              event.type === EventType.RUN_FINISHED &&
-              "usage" in event &&
-              event.usage &&
-              typeof event.usage === "object"
-            ) {
-              lastUsage = event.usage as Record<string, unknown>;
-            }
-            if (event.type === EventType.RUN_ERROR && "message" in event) {
-              runError = String(event.message);
-            }
-          },
-          error: (err) => {
-            clearTimeout(timeout);
-            reject(err);
-          },
-          complete: () => {
-            clearTimeout(timeout);
-            resolve();
-          },
-        });
-    });
+          threadId: `review:${task.id}`,
+          taskId: task.id,
+          roleLabel: "handoff_reviewer",
+        },
+        contextSource: {
+          load: async () => ({
+            systemPrompt: reviewSystemPrompt,
+            messages: [{ id: randomUUID(), role: "user", content: reviewPrompt }],
+          }),
+        },
+        toolPolicy: {
+          tools: readOnlyTools,
+          allowedTools: new Set(readOnlyTools.map((t) => t.name)),
+        },
+        model: {
+          modelSpec: llmTarget.modelSpec,
+          adapterOverride: llmTarget.override,
+          source: llmTarget.source,
+        },
+        budget: {
+          maxSteps: 5,
+          timeoutMs: 25_000,
+        },
+        outputTarget: {
+          emit: (event) => this.emitKernelEvent(event),
+        },
+      });
+      const result = await handle.promise;
+      text = result.text;
+      lastUsage = result.rawUsage;
+      if (result.usage) {
+        kernelUsage = {
+          promptTokens: result.usage.promptTokens,
+          completionTokens: result.usage.completionTokens,
+        };
+      }
+      if (result.reason !== "completed") {
+        runError = result.error ?? `Handoff review stopped with reason: ${result.reason}`;
+      }
+    } else {
+      const reviewer = tanstackAgent({
+        model: llmTarget.modelSpec,
+        adapterOverride: llmTarget.override,
+        maxSteps: 3,
+        tools: readOnlyTools,
+        allowedTools: new Set(readOnlyTools.map((t) => t.name)),
+        roleLabel: "handoff_reviewer",
+        prompt: reviewSystemPrompt,
+      });
+      await new Promise<void>((resolve, reject) => {
+        const timeout = setTimeout(() => {
+          reviewer.abortRun();
+          reject(new Error("Handoff review timed out"));
+        }, 25_000);
+        reviewer
+          .run({
+            threadId: `review:${task.id}`,
+            runId: randomUUID(),
+            messages: [{ id: randomUUID(), role: "user", content: reviewPrompt }],
+            state: {},
+            tools: [],
+            context: [],
+            forwardedProps: {},
+          })
+          .subscribe({
+            next: (event) => {
+              if (
+                (event.type === EventType.TEXT_MESSAGE_CHUNK ||
+                  event.type === EventType.TEXT_MESSAGE_CONTENT) &&
+                "delta" in event &&
+                typeof event.delta === "string"
+              ) {
+                text += event.delta;
+              }
+              if (
+                event.type === EventType.RUN_FINISHED &&
+                "usage" in event &&
+                event.usage &&
+                typeof event.usage === "object"
+              ) {
+                lastUsage = event.usage as Record<string, unknown>;
+              }
+              if (event.type === EventType.RUN_ERROR && "message" in event) {
+                runError = String(event.message);
+              }
+            },
+            error: (err) => {
+              clearTimeout(timeout);
+              reject(err);
+            },
+            complete: () => {
+              clearTimeout(timeout);
+              resolve();
+            },
+          });
+      });
+    }
     const providerPrompt = Number(
-      lastUsage?.promptTokens ?? lastUsage?.inputTokens ?? lastUsage?.prompt_tokens ?? 0,
+      kernelUsage?.promptTokens ??
+        lastUsage?.promptTokens ??
+        lastUsage?.inputTokens ??
+        lastUsage?.prompt_tokens ??
+        0,
     );
     const providerCompletion = Number(
-      lastUsage?.completionTokens ?? lastUsage?.outputTokens ?? lastUsage?.completion_tokens ?? 0,
+      kernelUsage?.completionTokens ??
+        lastUsage?.completionTokens ??
+        lastUsage?.outputTokens ??
+        lastUsage?.completion_tokens ??
+        0,
     );
     void this.userLlm
       .recordUsage(owner, {

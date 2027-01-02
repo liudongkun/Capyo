@@ -30,6 +30,7 @@ import { EventType, normalizeMessagesForModel } from "../../../../packages/domai
 import { MODEL_MAX_RETRIES } from "../config.ts";
 import { resolveDomesticLlm } from "../localization/llm-providers.ts";
 import { attachTurnContext, createLoopGuard, wrapToolsWithGuard } from "./loop/core.ts";
+import type { LoopGuard, WrapToolsOptions } from "./loop/types.ts";
 
 export interface LlmAdapterOverride {
   protocol?: "openai" | "anthropic" | "gemini";
@@ -330,6 +331,14 @@ export function tanstackAgent(options: {
   onStepStart?: (info: ModelStepStartInfo) => void | Promise<void>;
   /** Invoked after each underlying LLM request step settles with its per-step usage receipt. */
   onStepFinish?: (info: ModelStepFinishInfo) => void | Promise<void>;
+  /** Optional externally owned LoopGuard instance (used by unified kernel to avoid duplicate guards). */
+  loopGuard?: LoopGuard;
+  /** Optional hook invoked right before executing an allowed tool call. */
+  beforeToolExecute?: WrapToolsOptions["beforeExecute"];
+  /** Optional hook invoked after a tool call settles. */
+  afterToolExecute?: WrapToolsOptions["afterExecute"];
+  /** Optional hook invoked when permission gate or LoopGuard intercepts a tool call. */
+  onToolIntercept?: WrapToolsOptions["onIntercept"];
   /** Said when the step limit, not the model, ends a run; otherwise the reply just stops. */
   stepLimitNote?: string;
 }): LocalModelAgent {
@@ -366,11 +375,14 @@ export function tanstackAgent(options: {
             }
             const messagesWithContext = attachTurnContext(input.messages, contextLines.join("\n"));
 
-            const loopGuard = createLoopGuard({ maxRepeat: 2, maxBlocks: 2 });
+            const loopGuard = options.loopGuard ?? createLoopGuard({ maxRepeat: 2, maxBlocks: 2 });
             const guardedTools = wrapToolsWithGuard(options.tools, loopGuard, {
               parallelSafe: options.parallelSafeTools,
               allowedTools: options.allowedTools,
               roleLabel: options.roleLabel,
+              beforeExecute: options.beforeToolExecute,
+              afterExecute: options.afterToolExecute,
+              onIntercept: options.onToolIntercept,
             });
             const serverTools = guardedTools.map((tool) =>
               toolDefinition({

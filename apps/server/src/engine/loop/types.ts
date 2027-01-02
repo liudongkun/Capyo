@@ -63,6 +63,13 @@ export interface TaskReport {
 
 export type CompletionGateResult = { ok: true; report: TaskReport } | { ok: false; reason: string };
 
+export interface ToolInterceptInfo {
+  toolName: string;
+  args: unknown;
+  permissionDenied: boolean;
+  reason: string;
+}
+
 export interface WrapToolsOptions {
   /** Tools explicitly safe to execute concurrently within a single model turn. */
   parallelSafe?: ReadonlySet<string>;
@@ -73,6 +80,18 @@ export interface WrapToolsOptions {
   allowedTools?: ReadonlySet<string> | null;
   /** Role name included in runtime permission error messages. */
   roleLabel?: string;
+  /** Optional hook invoked right before executing an allowed, non-duplicate tool call. */
+  beforeExecute?: (call: { toolName: string; args: unknown }) => void | Promise<void>;
+  /** Optional hook invoked when permission gate or LoopGuard intercepts a call. */
+  onIntercept?: (info: ToolInterceptInfo) => void | Promise<void>;
+  /** Optional hook invoked after a tool call settles (allowed, intercepted, or errored). */
+  afterExecute?: (info: {
+    toolName: string;
+    ok: boolean;
+    intercepted?: boolean;
+    permissionDenied?: boolean;
+    error?: unknown;
+  }) => void | Promise<void>;
 }
 
 /** Hard recursion ceiling preventing unbounded subagent spawning. */

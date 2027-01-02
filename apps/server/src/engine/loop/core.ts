@@ -90,17 +90,54 @@ export function wrapToolsWithGuard(
     ...tool,
     execute: async (args: unknown) => {
       if (allowedTools && !allowedTools.has(tool.name)) {
+        const reason = `Permission denied: tool "${tool.name}" is not allowed for role "${roleLabel}". Stay within your assigned role.`;
+        await opts.onIntercept?.({
+          toolName: tool.name,
+          args,
+          permissionDenied: true,
+          reason,
+        });
+        await opts.afterExecute?.({
+          toolName: tool.name,
+          ok: false,
+          intercepted: true,
+          permissionDenied: true,
+        });
         return {
           intercepted: true,
           permissionDenied: true,
-          error: `Permission denied: tool "${tool.name}" is not allowed for role "${roleLabel}". Stay within your assigned role.`,
+          error: reason,
         };
       }
       const verdict = guard.check(tool.name, args);
       if (!verdict.allowed) {
+        await opts.onIntercept?.({
+          toolName: tool.name,
+          args,
+          permissionDenied: false,
+          reason: verdict.reason,
+        });
+        await opts.afterExecute?.({
+          toolName: tool.name,
+          ok: false,
+          intercepted: true,
+          permissionDenied: false,
+        });
         return { intercepted: true, error: verdict.reason };
       }
-      const invoke = () => (tool.execute as (a: unknown) => Promise<unknown>)(args);
+      const invoke = async () => {
+        try {
+          if (opts.beforeExecute) {
+            await opts.beforeExecute({ toolName: tool.name, args });
+          }
+          const result = await (tool.execute as (a: unknown) => Promise<unknown>)(args);
+          await opts.afterExecute?.({ toolName: tool.name, ok: true });
+          return result;
+        } catch (error) {
+          await opts.afterExecute?.({ toolName: tool.name, ok: false, error });
+          throw error;
+        }
+      };
       return parallelSafe.has(tool.name) ? invoke() : runSerial(invoke);
     },
   }));
