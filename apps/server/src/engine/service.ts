@@ -49,6 +49,12 @@ import { SpacesService } from "../spaces/service.ts";
 import { ThreadService } from "../threads.ts";
 import { WikiService } from "../wiki/service.ts";
 import type { WorkspaceService } from "../workspace.ts";
+import {
+  buildFinalDeliveryKey,
+  DurableInboxService,
+  type InboxUrgency,
+} from "./continuity/inbox.ts";
+import { artifactRef, RunTranscriptService, runRef, taskRef } from "./continuity/transcript.ts";
 import { analyzeSpending } from "./finance.ts";
 import { runAgent } from "./kernel/run-agent.ts";
 import type { AgentKernelEvent } from "./kernel/types.ts";
@@ -106,6 +112,8 @@ export class AgentService {
   readonly wiki: WikiService;
   readonly persona: PersonaService;
   readonly threads: ThreadService;
+  readonly inbox: DurableInboxService;
+  readonly transcripts: RunTranscriptService;
   readonly userLlm: UserLlmService;
   readonly breaker: ReliabilityBreakerService;
   readonly specCancel: SpecCancelService;
@@ -144,6 +152,10 @@ export class AgentService {
     this.search = new SearchService(db);
     this.memory = new MemoryService(db, config);
     this.spaces = new SpacesService(db);
+    this.threads = new ThreadService(db);
+    this.inbox = new DurableInboxService(db, config);
+    this.transcripts = new RunTranscriptService(db);
+    this.onKernelEvent((event) => this.transcripts.handleKernelEvent(event));
     this.feed = new FeedService(this);
     this.proactive = new ProactiveService(this);
     this.interviews = new InterviewService(db, workspace, (owner, mails, now) =>
@@ -153,7 +165,6 @@ export class AgentService {
     this.evals = new EvalService(db);
     this.wiki = new WikiService(db, config, (owner) => this.userLlm.resolveForOwner(owner));
     this.persona = new PersonaService(db, config);
-    this.threads = new ThreadService(db);
     this.breaker = new ReliabilityBreakerService(db, config);
     this.specCancel = new SpecCancelService(db);
     this.locks = new ResourceLockService(db, this.specCancel, {
@@ -228,6 +239,68 @@ export class AgentService {
     this.maintenance = undefined;
     await this.worker.stop();
     while (this.refreshing) await new Promise((resolve) => setTimeout(resolve, 10));
+    await this.transcripts.flush().catch(() => undefined);
+  }
+  async recoverPendingInbox(options: { nowMs?: number; overdueMs?: number } = {}): Promise<number> {
+    if (this.config.continuityMode === "legacy") return 0;
+    const nowMs = options.nowMs ?? Date.now();
+    const overdueMs = Math.max(0, options.overdueMs ?? 30_000);
+    const cutoffIso = new Date(nowMs - overdueMs).toISOString();
+    const overdue = await this.inbox.scanOverdueHighUrgency(cutoffIso, 100);
+    let deliveredCount = 0;
+
+    for (const event of overdue) {
+      const taskId = typeof event.payload.taskId === "string" ? event.payload.taskId : undefined;
+      if (event.source === "task" && taskId) {
+        const task = await this.db.get<AgentTask>(event.owner, "tasks", taskId);
+        if (task) {
+          const check = await this.specCancel.verifyDeliveryBoundary(event.owner, task, task);
+          if (!check.allow || event.specRevision < (task.specRevision ?? 1)) {
+            await this.inbox.markStatusIfPending(event.owner, event.id, "stale");
+            continue;
+          }
+        }
+      }
+
+      const messageId = event.dedupeKey.startsWith("final:")
+        ? event.dedupeKey
+        : typeof event.payload.finalDeliveryKey === "string"
+          ? event.payload.finalDeliveryKey
+          : typeof event.payload.cardDedupeKey === "string"
+            ? event.payload.cardDedupeKey
+            : `inbox:${event.dedupeKey}`;
+
+      const rendered =
+        typeof event.payload.renderedContent === "string" &&
+        event.payload.renderedContent.trim().length > 0
+          ? event.payload.renderedContent
+          : event.refs.length > 0
+            ? `${event.summary}\nRefs: ${event.refs.join(", ")}`
+            : event.summary;
+
+      try {
+        const appended = await this.threads.appendToMainChat(event.owner, {
+          id: messageId,
+          content: rendered,
+          name: event.source === "proactive" ? "proactive" : "handoff",
+        });
+        await this.inbox.markStatusIfPending(event.owner, event.id, "delivered");
+        if (appended.appended) deliveredCount++;
+        if (event.rootTaskId && event.dedupeKey.startsWith("final:")) {
+          await this.inbox.markRootPendingHandled(
+            event.owner,
+            event.rootTaskId,
+            event.specRevision,
+            "merged",
+            event.id,
+          );
+        }
+      } catch (error) {
+        backgroundFailure("recover pending inbox event", error);
+      }
+    }
+
+    return deliveredCount;
   }
   private async maintain() {
     if (this.refreshing) return;
@@ -238,6 +311,7 @@ export class AgentService {
       // Recover publications if the process exited after committing an outcome.
       for (const { owner, value } of await this.db.scan<AgentTask>("tasks"))
         await this.publishOutcome(owner, value);
+      await this.recoverPendingInbox();
       for (const { owner, value } of await this.db.scan<Monitor>("monitors"))
         await this.activateMonitor(owner, value);
       for (const { owner, value } of await this.db.scan<Idea>("ideas"))
@@ -1438,6 +1512,48 @@ export class AgentService {
       plan: task.plan.map((s) => ({ ...s, status: "succeeded" as const })),
     };
   }
+  private summarizeRootGroupProgress(
+    task: AgentTask,
+    allTasks: readonly AgentTask[],
+  ): SiblingProgress | null {
+    const rootTaskId = task.rootTaskId;
+    if (!rootTaskId || rootTaskId === task.id) return null;
+    const settledStatuses = new Set(["succeeded", "failed", "waiting_input", "cancelled"]);
+    const group = allTasks.filter((c) => c.rootTaskId === rootTaskId && c.id !== rootTaskId);
+    const byId = new Map(group.map((t) => [t.id, t]));
+    byId.set(task.id, task);
+    const siblingsRaw = [...byId.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    if (siblingsRaw.length < 2) return null;
+    const parentTask = allTasks.find((t) => t.id === rootTaskId);
+    const settled = siblingsRaw.filter((t) => settledStatuses.has(t.status)).length;
+    const total = siblingsRaw.length;
+    const pending = total - settled;
+    return {
+      groupId: rootTaskId,
+      groupKind: "coordinator",
+      ...(parentTask?.title ? { parentTitle: parentTask.title } : {}),
+      total,
+      settled,
+      pending,
+      allSettled: pending === 0,
+      siblings: siblingsRaw.map((s) => {
+        const body =
+          s.status === "failed"
+            ? (s.error ?? undefined)
+            : s.status === "waiting_input"
+              ? (s.question ?? undefined)
+              : (s.result ?? undefined);
+        return {
+          shortId: s.id.slice(0, 8),
+          profile: typeof s.input?.profile === "string" ? s.input.profile : "general",
+          title: s.title,
+          status: s.status,
+          ...(body ? { summary: body.replace(/\s+/g, " ").trim().slice(0, 180) } : {}),
+          unresolvedCount: 0,
+        };
+      }),
+    };
+  }
   async publishOutcome(owner: string, saved: AgentTask) {
     const task = await this.getTask(owner, saved.id);
     const deliveryCheck = await this.specCancel.verifyDeliveryBoundary(owner, saved, task);
@@ -1450,6 +1566,11 @@ export class AgentService {
         title: "Stale delivery blocked",
         detail: deliveryCheck.reason ?? "Blocked by delivery spec/cancel gate",
       });
+      if (this.config.continuityMode !== "legacy") {
+        await this.inbox
+          .markStaleBySpecRevision(owner, task.rootTaskId ?? task.id, task.specRevision ?? 1)
+          .catch(() => undefined);
+      }
       return;
     }
     if (task.status === "succeeded") {
@@ -1517,35 +1638,257 @@ export class AgentService {
         { status: "active", error: task.error },
         { status: "paused" },
       );
-    // Hand settled Layer-2/Layer-3 outcomes back through main-brain read-only review before relaying
-    // to main chat (skip `proactive`, zero-token reminders, and cancelled notices; fall back to the
-    // deterministic HandoffCard if review is unconfigured, times out, or fails).
+    // Hand settled Layer-2/Layer-3 outcomes through Durable Inbox + Attention Router (or legacy
+    // direct handoff when `continuityMode === "legacy"`), keeping `reviewHandoff` as the single
+    // interrupt-channel renderer.
     if (task.kind !== "proactive") {
+      const hasExplicitRootGroup = Boolean(task.rootTaskId && task.rootTaskId !== task.id);
       const hasGroup =
-        typeof task.input.parentTaskId === "string" || typeof task.input.fanoutGroupId === "string";
+        typeof task.input.parentTaskId === "string" ||
+        typeof task.input.fanoutGroupId === "string" ||
+        hasExplicitRootGroup;
       const allTasks = hasGroup ? await this.db.list<AgentTask>(owner, "tasks") : [];
-      const siblingProgress = hasGroup ? summarizeSiblingProgress(task, allTasks) : null;
+      const siblingProgress = hasGroup
+        ? (summarizeSiblingProgress(task, allTasks) ??
+          (hasExplicitRootGroup ? this.summarizeRootGroupProgress(task, allTasks) : null))
+        : null;
       const card = formatHandoffCard(task, {
         superseded: Boolean(task.state.supersededByTaskId),
         siblingProgress,
       });
-      if (card) {
-        const isPureReminder = Boolean(task.input.schedule) && task.input.runWithModel !== true;
-        const reviewKey = `handoff-review:${task.id}:${task.status}:${task.attempts}`;
-        const reviewed =
-          !isPureReminder && task.status !== "cancelled"
-            ? await this.reviewHandoff(owner, task, card, reviewKey, siblingProgress).catch(
-                () => null,
-              )
-            : null;
-        if (reviewed === "duplicate") return;
-        await this.threads
-          .appendToMainChat(owner, {
-            id: reviewed ? reviewKey : card.dedupeKey,
-            content: reviewed ?? card.text,
-            name: "handoff",
-          })
-          .catch(() => undefined);
+
+      if (this.config.continuityMode === "legacy") {
+        if (card) {
+          const isPureReminder = Boolean(task.input.schedule) && task.input.runWithModel !== true;
+          const reviewKey = `handoff-review:${task.id}:${task.status}:${task.attempts}`;
+          const reviewed =
+            !isPureReminder && task.status !== "cancelled"
+              ? await this.reviewHandoff(owner, task, card, reviewKey, siblingProgress).catch(
+                  () => null,
+                )
+              : null;
+          if (reviewed === "duplicate") return;
+          await this.threads
+            .appendToMainChat(owner, {
+              id: reviewed ? reviewKey : card.dedupeKey,
+              content: reviewed ?? card.text,
+              name: "handoff",
+            })
+            .catch(() => undefined);
+        }
+        return;
+      }
+
+      if (!card && task.status !== "waiting_approval") return;
+
+      const isSchedule = Boolean(task.input.schedule);
+      const isPureReminder = isSchedule && task.input.runWithModel !== true;
+      const isSupersededOrCancelled =
+        task.status === "cancelled" || Boolean(task.state.supersededByTaskId);
+      const needsDecision = task.status === "waiting_input" || task.status === "waiting_approval";
+      const hasPendingSiblings = Boolean(siblingProgress && !siblingProgress.allSettled);
+      const isFinalOrStandalone = !hasPendingSiblings;
+      const groupRootId =
+        task.rootTaskId && task.rootTaskId !== task.id
+          ? task.rootTaskId
+          : (siblingProgress?.groupId ?? task.rootTaskId ?? task.id);
+      const effectiveSpecRevision =
+        typeof task.input.parentSpecRevision === "number"
+          ? task.input.parentSpecRevision
+          : (task.specRevision ?? 1);
+      const isFinalSuccess = task.status === "succeeded" && isFinalOrStandalone;
+      const finalDeliveryKey = isFinalSuccess
+        ? buildFinalDeliveryKey(owner, groupRootId, effectiveSpecRevision)
+        : undefined;
+      const urgency: InboxUrgency =
+        needsDecision || task.status === "failed"
+          ? "high"
+          : isSupersededOrCancelled || isPureReminder
+            ? "low"
+            : "normal";
+
+      const runRecords = await this.transcripts.listByTask(owner, task.id).catch(() => []);
+      const refs: string[] = [taskRef(task.id)];
+      const latestRun = runRecords.at(-1);
+      if (latestRun) refs.push(runRef(latestRun.id));
+      for (const aid of task.artifactIds.slice(0, 5)) {
+        refs.push(artifactRef(aid));
+      }
+
+      const summary =
+        task.status === "waiting_approval"
+          ? `[待确认审批] ${task.title}`
+          : (card?.summary ?? task.result ?? task.title);
+      const renderedFallback =
+        task.status === "waiting_approval"
+          ? `[待确认审批] ${task.title}\n请查看待审批操作并确认后再继续执行。`
+          : (card?.text ?? summary);
+      const itemDedupeKey =
+        isFinalSuccess && !siblingProgress && finalDeliveryKey
+          ? finalDeliveryKey
+          : task.status === "waiting_approval"
+            ? `approval:${task.id}:${task.actionId ?? task.attempts}:v${effectiveSpecRevision}`
+            : `task:${task.id}:${task.status}:${task.attempts}:v${effectiveSpecRevision}`;
+
+      const mainMeta = await this.db.get<{ threadId: string }>(
+        owner,
+        "conversation-settings",
+        "main",
+      );
+      const { event: inboxEvent, inserted } = await this.inbox.enqueue({
+        owner,
+        threadId: mainMeta?.threadId ?? null,
+        rootTaskId: groupRootId,
+        specRevision: effectiveSpecRevision,
+        source: isSchedule ? "schedule" : "task",
+        dedupeKey: itemDedupeKey,
+        summary,
+        refs,
+        needsDecision,
+        urgency,
+        payload: {
+          taskId: task.id,
+          taskStatus: task.status,
+          taskTitle: task.title,
+          attempts: task.attempts,
+          isPureReminder,
+          cardDedupeKey: card?.dedupeKey ?? itemDedupeKey,
+          renderedContent: renderedFallback,
+          ...(finalDeliveryKey ? { finalDeliveryKey } : {}),
+          ...(task.actionId ? { actionId: task.actionId } : {}),
+        },
+      });
+      if (!inserted && inboxEvent.status !== "pending") {
+        return;
+      }
+
+      const isUserActiveInChat = await this.inbox.isUserActiveInChat(owner, this.threads);
+      const route = this.inbox.routeAttention(inboxEvent, {
+        isUserActiveInChat,
+        isFinalOrStandalone,
+        hasPendingSiblings,
+        isRoutineDigest: isSupersededOrCancelled,
+      });
+
+      if (route === "merge_next_turn") {
+        return;
+      }
+      if (route === "fold_digest") {
+        await this.inbox.markStatus(
+          owner,
+          inboxEvent.id,
+          isSupersededOrCancelled ? "stale" : "folded",
+        );
+        return;
+      }
+
+      let finalInboxId: string | undefined;
+      if (isFinalSuccess && finalDeliveryKey && siblingProgress?.allSettled) {
+        const siblingRefs = [...refs];
+        for (const candidate of allTasks) {
+          if (candidate.id === task.id) continue;
+          const inSameGroup =
+            candidate.input?.parentTaskId === siblingProgress.groupId ||
+            candidate.input?.fanoutGroupId === siblingProgress.groupId ||
+            (hasExplicitRootGroup &&
+              candidate.rootTaskId === groupRootId &&
+              candidate.id !== groupRootId);
+          if (inSameGroup) {
+            siblingRefs.push(taskRef(candidate.id));
+          }
+        }
+        const finalRow = await this.inbox.enqueue({
+          owner,
+          threadId: mainMeta?.threadId ?? null,
+          rootTaskId: groupRootId,
+          specRevision: effectiveSpecRevision,
+          source: isSchedule ? "schedule" : "task",
+          dedupeKey: finalDeliveryKey,
+          summary: card?.summary ?? summary,
+          refs: siblingRefs,
+          needsDecision: false,
+          urgency: "high",
+          payload: {
+            taskId: task.id,
+            taskStatus: task.status,
+            taskTitle: task.title,
+            finalDeliveryKey,
+            cardDedupeKey: card?.dedupeKey ?? finalDeliveryKey,
+            renderedContent: renderedFallback,
+            siblingCount: siblingProgress.total,
+          },
+        });
+        if (!finalRow.inserted && finalRow.event.status !== "pending") {
+          await this.inbox.markStatusIfPending(owner, inboxEvent.id, "merged");
+          return;
+        }
+        finalInboxId = finalRow.event.id;
+      }
+
+      const reviewKey = `handoff-review:${task.id}:${task.status}:${task.attempts}`;
+      const reviewed =
+        card && !isPureReminder && !isSupersededOrCancelled
+          ? await this.reviewHandoff(
+              owner,
+              task,
+              card,
+              reviewKey,
+              siblingProgress,
+              finalDeliveryKey,
+            ).catch(() => null)
+          : null;
+      if (reviewed === "duplicate") {
+        if (finalInboxId) {
+          await this.inbox.markStatus(owner, finalInboxId, "delivered");
+          await this.inbox.markRootPendingHandled(
+            owner,
+            groupRootId,
+            effectiveSpecRevision,
+            "merged",
+            finalInboxId,
+          );
+        } else {
+          await this.inbox.markStatus(owner, inboxEvent.id, "delivered");
+        }
+        return;
+      }
+
+      const messageId =
+        finalDeliveryKey ??
+        (task.status === "waiting_approval"
+          ? itemDedupeKey
+          : reviewed
+            ? reviewKey
+            : (card?.dedupeKey ?? itemDedupeKey));
+
+      await this.threads
+        .appendToMainChat(owner, {
+          id: messageId,
+          content: reviewed ?? renderedFallback,
+          name: "handoff",
+        })
+        .catch(() => undefined);
+
+      if (finalInboxId) {
+        await this.inbox.markStatus(owner, finalInboxId, "delivered");
+        await this.inbox.markRootPendingHandled(
+          owner,
+          groupRootId,
+          effectiveSpecRevision,
+          "merged",
+          finalInboxId,
+        );
+      } else {
+        await this.inbox.markStatus(owner, inboxEvent.id, "delivered");
+        if (siblingProgress?.allSettled || isFinalSuccess) {
+          await this.inbox.markRootPendingHandled(
+            owner,
+            groupRootId,
+            effectiveSpecRevision,
+            "merged",
+            inboxEvent.id,
+          );
+        }
       }
     }
   }
@@ -1555,11 +1898,19 @@ export class AgentService {
     card: HandoffCard,
     reviewKey: string,
     siblingProgress?: SiblingProgress | null,
+    finalDeliveryKey?: string,
   ): Promise<string | "duplicate" | null> {
     if (this.config.agentBackend !== "model") return null;
     const main = await this.threads.ensureMainThread(owner);
     const thread = await this.threads.getOrCreate(owner, main.threadId, "Main chat");
-    if (thread.messages.some((m) => m.id === reviewKey || m.id === card.dedupeKey)) {
+    if (
+      thread.messages.some(
+        (m) =>
+          m.id === reviewKey ||
+          m.id === card.dedupeKey ||
+          (finalDeliveryKey !== undefined && m.id === finalDeliveryKey),
+      )
+    ) {
       return "duplicate";
     }
     const llmTarget = await this.userLlm.resolveForOwner(owner);

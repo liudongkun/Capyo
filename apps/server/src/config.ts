@@ -79,6 +79,8 @@ export interface Config {
   operationExecLeaseMs?: number;
   budgetDefaultMaxRetries?: number;
   agentKernelEntries?: AgentKernelEntry[];
+  continuityMode?: "smart" | "legacy";
+  inboxActiveChatWindowMs?: number;
 }
 
 export type AgentKernelEntry = "chat" | "task" | "schedule" | "review";
@@ -205,6 +207,9 @@ export function readConfig(): Config {
   const reliabilityMode = process.env.RELIABILITY_MODE?.trim() || "opt_in";
   if (reliabilityMode !== "off" && reliabilityMode !== "opt_in" && reliabilityMode !== "all")
     throw new Error("RELIABILITY_MODE must be off, opt_in or all");
+  const continuityMode = process.env.CONTINUITY_MODE?.trim() || "smart";
+  if (continuityMode !== "smart" && continuityMode !== "legacy")
+    throw new Error("CONTINUITY_MODE must be smart or legacy");
   const e2bApiKey = process.env.E2B_API_KEY?.trim();
   if (process.env.COMPUTER_ENABLED === "true" && computerProvider === "e2b-desktop") {
     if (!e2bApiKey)
@@ -281,6 +286,8 @@ export function readConfig(): Config {
     operationExecLeaseMs: positiveIntEnv("OPERATION_EXEC_LEASE_MS", 60_000),
     budgetDefaultMaxRetries: nonNegativeIntEnv("BUDGET_DEFAULT_MAX_RETRIES", 3),
     agentKernelEntries: parseAgentKernelEntries(process.env.AGENT_KERNEL_ENTRIES),
+    continuityMode,
+    inboxActiveChatWindowMs: nonNegativeIntEnv("INBOX_ACTIVE_CHAT_WINDOW_MS", 60_000),
   };
   if (
     mode === "live" &&

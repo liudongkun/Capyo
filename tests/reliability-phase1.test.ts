@@ -10,6 +10,7 @@ import {
   applySchemaMigrations,
   PHASE1_RELIABILITY_SEQUENCES,
   PHASE1_RELIABILITY_TABLES,
+  SCHEMA_MIGRATIONS,
 } from "../apps/server/src/db-schema.ts";
 import {
   BudgetLedgerService,
@@ -88,11 +89,12 @@ describe("Phase 1A: transaction engine, schema migrations, and breaker controls"
     const db = await createStore();
     try {
       // createStore() already ran applySchemaMigrations; re-running must be a clean no-op.
+      const latestVersion = SCHEMA_MIGRATIONS.at(-1)?.version ?? 1;
       const second = await applySchemaMigrations({
         query: (sql, params) => db.rawQuery(sql, params),
       });
       assert.deepEqual(second.applied, []);
-      assert.equal(second.currentVersion, 1);
+      assert.equal(second.currentVersion, latestVersion);
 
       // Force re-executing every DDL statement must also be 100% idempotent.
       const forced = await applySchemaMigrations(
@@ -100,7 +102,7 @@ describe("Phase 1A: transaction engine, schema migrations, and breaker controls"
         { force: true },
       );
       assert.deepEqual(forced.applied, []);
-      assert.equal(forced.currentVersion, 1);
+      assert.equal(forced.currentVersion, latestVersion);
 
       // Verify all 12 relational tables exist in public schema.
       const tablesRes = await db.rawQuery<{ tablename: string }>(

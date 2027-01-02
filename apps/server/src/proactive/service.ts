@@ -13,6 +13,7 @@ import {
   proactiveScheduleSchema,
   pushProactiveEventSchema,
 } from "../../../../packages/domain/src/proactive.ts";
+import type { InboxUrgency } from "../engine/continuity/inbox.ts";
 import { localDateAndHour } from "../engine/loop/schedules.ts";
 import type { AgentService } from "../engine/service.ts";
 import type { TaskContext } from "../engine/worker.ts";
@@ -219,6 +220,14 @@ export class ProactiveService {
       let taskId: string | undefined;
       let actionId: string | undefined;
 
+      const useSmartInbox = this.agent.config.continuityMode !== "legacy";
+      const mainMeta = useSmartInbox
+        ? await this.agent.db.get<{ threadId: string }>(owner, "conversation-settings", "main")
+        : null;
+      const isUserActiveInChat = useSmartInbox
+        ? await this.agent.inbox.isUserActiveInChat(owner, this.agent.threads, undefined, now)
+        : false;
+
       if (triage.decision === "digest") {
         status = "digested";
         newDigestItems.push({
@@ -230,9 +239,37 @@ export class ProactiveService {
           importance: triage.importance,
           occurredAt: event.occurredAt,
         });
+        if (useSmartInbox) {
+          const { event: inboxEvent } = await this.agent.inbox.enqueue({
+            owner,
+            threadId: mainMeta?.threadId ?? null,
+            source: "proactive",
+            dedupeKey: `proactive:digest:${event.fingerprint}`,
+            summary: `${event.title} — ${event.summary}`,
+            needsDecision: false,
+            urgency: "low",
+            createdAt: processedAt,
+            payload: {
+              eventId: event.id,
+              fingerprint: event.fingerprint,
+              source: event.source,
+              importance: triage.importance,
+              decision: "digest",
+            },
+          });
+          const route = this.agent.inbox.routeAttention(inboxEvent, {
+            isUserActiveInChat,
+            isFinalOrStandalone: false,
+            isRoutineDigest: true,
+          });
+          if (route === "fold_digest") {
+            await this.agent.inbox.markStatusIfPending(owner, inboxEvent.id, "folded");
+          }
+        }
       } else if (triage.decision === "notify") {
         status = "notified";
         const notifyKey = `proactive:notify:${event.fingerprint}`;
+        const renderedContent = `${event.title}\n\n${event.summary}${triage.reasons.length ? `\n\n（${triage.reasons.join("；")}）` : ""}`;
         await this.agent.notify(
           owner,
           event.title,
@@ -240,13 +277,53 @@ export class ProactiveService {
           undefined,
           notifyKey,
         );
-        await this.agent.threads
-          .appendToMainChat(owner, {
-            id: `proactive-${event.fingerprint.slice(0, 16)}`,
-            content: `${event.title}\n\n${event.summary}${triage.reasons.length ? `\n\n（${triage.reasons.join("；")}）` : ""}`,
+        if (useSmartInbox) {
+          const urgency: InboxUrgency =
+            triage.importance >= 0.8 || triage.conflicts.length > 0 ? "high" : "normal";
+          const { event: inboxEvent } = await this.agent.inbox.enqueue({
+            owner,
+            threadId: mainMeta?.threadId ?? null,
+            source: "proactive",
+            dedupeKey: notifyKey,
+            summary: `${event.title} — ${event.summary}`,
+            needsDecision: false,
+            urgency,
             createdAt: processedAt,
-          })
-          .catch(() => undefined);
+            payload: {
+              eventId: event.id,
+              fingerprint: event.fingerprint,
+              source: event.source,
+              importance: triage.importance,
+              decision: "notify",
+              cardDedupeKey: `proactive-${event.fingerprint.slice(0, 16)}`,
+              renderedContent,
+            },
+          });
+          const route = this.agent.inbox.routeAttention(inboxEvent, {
+            isUserActiveInChat,
+            isFinalOrStandalone: true,
+          });
+          if (route === "interrupt") {
+            await this.agent.threads
+              .appendToMainChat(owner, {
+                id: `proactive-${event.fingerprint.slice(0, 16)}`,
+                content: renderedContent,
+                createdAt: processedAt,
+              })
+              .catch(() => undefined);
+            await this.agent.inbox.markStatusIfPending(owner, inboxEvent.id, "delivered");
+          } else if (route === "fold_digest") {
+            await this.agent.inbox.markStatusIfPending(owner, inboxEvent.id, "folded");
+          }
+        } else {
+          await this.agent.threads
+            .appendToMainChat(owner, {
+              id: `proactive-${event.fingerprint.slice(0, 16)}`,
+              content: renderedContent,
+              createdAt: processedAt,
+            })
+            .catch(() => undefined);
+        }
         notificationId = digestHash(notifyKey);
       } else if (triage.decision === "act_plan") {
         if (triage.plannedAction.kind === "prepare_action" && triage.plannedAction.actionProposal) {
@@ -260,6 +337,7 @@ export class ProactiveService {
             actionId = proposal.id;
             status = "proposed";
             const notifyKey = `proactive:proposal:${event.fingerprint}`;
+            const renderedContent = `待确认操作：${proposal.title}\n${triage.reasons.join("；")}。\n请在右侧「批准」栏确认后再执行。`;
             await this.agent.notify(
               owner,
               `待确认：${proposal.title}`,
@@ -267,13 +345,48 @@ export class ProactiveService {
               undefined,
               notifyKey,
             );
-            await this.agent.threads
-              .appendToMainChat(owner, {
-                id: `proactive-prop-${event.fingerprint.slice(0, 16)}`,
-                content: `待确认操作：${proposal.title}\n${triage.reasons.join("；")}。\n请在右侧「批准」栏确认后再执行。`,
+            if (useSmartInbox) {
+              const { event: inboxEvent } = await this.agent.inbox.enqueue({
+                owner,
+                threadId: mainMeta?.threadId ?? null,
+                source: "proactive",
+                dedupeKey: notifyKey,
+                summary: `待确认操作：${proposal.title}`,
+                needsDecision: true,
+                urgency: "high",
                 createdAt: processedAt,
-              })
-              .catch(() => undefined);
+                payload: {
+                  eventId: event.id,
+                  fingerprint: event.fingerprint,
+                  actionId: proposal.id,
+                  decision: "act_plan",
+                  cardDedupeKey: `proactive-prop-${event.fingerprint.slice(0, 16)}`,
+                  renderedContent,
+                },
+              });
+              const route = this.agent.inbox.routeAttention(inboxEvent, {
+                isUserActiveInChat,
+                isFinalOrStandalone: true,
+              });
+              if (route === "interrupt") {
+                await this.agent.threads
+                  .appendToMainChat(owner, {
+                    id: `proactive-prop-${event.fingerprint.slice(0, 16)}`,
+                    content: renderedContent,
+                    createdAt: processedAt,
+                  })
+                  .catch(() => undefined);
+                await this.agent.inbox.markStatusIfPending(owner, inboxEvent.id, "delivered");
+              }
+            } else {
+              await this.agent.threads
+                .appendToMainChat(owner, {
+                  id: `proactive-prop-${event.fingerprint.slice(0, 16)}`,
+                  content: renderedContent,
+                  createdAt: processedAt,
+                })
+                .catch(() => undefined);
+            }
             notificationId = digestHash(notifyKey);
           } catch {
             // If disconnected or proposal validation fails, fall back cleanly to delegating a review task.
@@ -555,14 +668,62 @@ export class ProactiveService {
       .map((item, idx) => `${idx + 1}. [${item.source}] ${item.title} — ${item.summary}`)
       .join("\n");
     const title = `主动感知摘要（${items.length} 条）`;
+    const renderedContent = `${title}\n\n${body}`;
     await this.agent.notify(owner, title, body, undefined, key);
-    await this.agent.threads
-      .appendToMainChat(owner, {
-        id: `proactive-digest-${digestHash(key).slice(0, 16)}`,
-        content: `${title}\n\n${body}`,
+    if (this.agent.config.continuityMode !== "legacy") {
+      const mainMeta = await this.agent.db.get<{ threadId: string }>(
+        owner,
+        "conversation-settings",
+        "main",
+      );
+      const isUserActiveInChat = await this.agent.inbox.isUserActiveInChat(
+        owner,
+        this.agent.threads,
+        undefined,
+        now,
+      );
+      const { event: inboxEvent } = await this.agent.inbox.enqueue({
+        owner,
+        threadId: mainMeta?.threadId ?? null,
+        source: "proactive",
+        dedupeKey: key,
+        summary: `${title}：${items.map((i) => i.title).join("、")}`,
+        needsDecision: false,
+        urgency: "low",
         createdAt: new Date(now).toISOString(),
-      })
-      .catch(() => undefined);
+        payload: {
+          decision: "digest_flush",
+          itemCount: items.length,
+          cardDedupeKey: `proactive-digest-${digestHash(key).slice(0, 16)}`,
+          renderedContent,
+        },
+      });
+      const route = this.agent.inbox.routeAttention(inboxEvent, {
+        isUserActiveInChat,
+        isFinalOrStandalone: false,
+        isRoutineDigest: !isUserActiveInChat,
+      });
+      if (route === "interrupt") {
+        await this.agent.threads
+          .appendToMainChat(owner, {
+            id: `proactive-digest-${digestHash(key).slice(0, 16)}`,
+            content: renderedContent,
+            createdAt: new Date(now).toISOString(),
+          })
+          .catch(() => undefined);
+        await this.agent.inbox.markStatusIfPending(owner, inboxEvent.id, "delivered");
+      } else if (route === "fold_digest") {
+        await this.agent.inbox.markStatusIfPending(owner, inboxEvent.id, "folded");
+      }
+    } else {
+      await this.agent.threads
+        .appendToMainChat(owner, {
+          id: `proactive-digest-${digestHash(key).slice(0, 16)}`,
+          content: renderedContent,
+          createdAt: new Date(now).toISOString(),
+        })
+        .catch(() => undefined);
+    }
     const maxImportance = Math.max(...items.map((i) => i.importance), 0.4);
     await this.delivery
       .deliver(

@@ -40,6 +40,8 @@ export const PHASE1_RELIABILITY_TABLES = [
 
 export const PHASE1_RELIABILITY_SEQUENCES = ["resource_lock_fence_seq"] as const;
 
+export const M2_CONTINUITY_TABLES = ["inbox_events"] as const;
+
 export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
   {
     version: 1,
@@ -260,6 +262,34 @@ export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
         PRIMARY KEY (owner, run_id, call_id)
       )`,
       `CREATE INDEX IF NOT EXISTS idx_budget_entries_root_status ON budget_ledger_entries (owner, root_task_id, status)`,
+    ],
+  },
+  {
+    version: 2,
+    name: "002_m2_durable_inbox",
+    statements: [
+      `CREATE TABLE IF NOT EXISTS inbox_events (
+        owner text NOT NULL,
+        id text NOT NULL,
+        thread_id text,
+        root_task_id text,
+        spec_revision integer NOT NULL DEFAULT 1 CHECK (spec_revision >= 1),
+        source text NOT NULL CHECK (source IN ('task', 'schedule', 'proactive', 'user')),
+        dedupe_key text NOT NULL,
+        summary text NOT NULL,
+        refs jsonb NOT NULL DEFAULT '[]'::jsonb,
+        needs_decision boolean NOT NULL DEFAULT false,
+        urgency text NOT NULL DEFAULT 'normal' CHECK (urgency IN ('low', 'normal', 'high')),
+        status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'delivered', 'merged', 'folded', 'stale')),
+        payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        handled_at timestamptz,
+        PRIMARY KEY (owner, id),
+        UNIQUE (owner, dedupe_key)
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_inbox_events_thread_status ON inbox_events (owner, thread_id, status, urgency)`,
+      `CREATE INDEX IF NOT EXISTS idx_inbox_events_status_urgency_created ON inbox_events (owner, status, urgency, created_at)`,
+      `CREATE INDEX IF NOT EXISTS idx_inbox_events_root_task ON inbox_events (owner, root_task_id) WHERE root_task_id IS NOT NULL`,
     ],
   },
 ];
